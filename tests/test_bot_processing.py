@@ -216,6 +216,30 @@ def test_instagram_stkn_message_delivers_clean_links_before_deleting_original(mo
     assert f"]({original})" in sent["text"]  # Explicit original link remains available.
 
 
+def test_instagram_story_permalink_message_delivers_clean_links_before_deleting_original(monkeypatch):
+    monkeypatch.setattr(bot, "IG_CACHE_BUST", False)
+    original = (
+        "https://www.instagram.com/stories/theswissdriver/4009766202225767834"
+        "?utm_source=ig_story_item_share&srtk=dGdueTJsMTdoYm9u"
+    )
+    clean = "https://www.instagram.com/stories/theswissdriver/4009766202225767834"
+    fixed = f"https://{bot.IG_PROXY_ORDER[0]}/stories/theswissdriver/4009766202225767834"
+    update, context = _incoming(f"Keep this explanation {original}", thread_id=42)
+    operations = Mock()
+    operations.attach_mock(context.bot.send_message, "send")
+    operations.attach_mock(update.message.delete, "delete")
+
+    _run(bot.process_message(update, context))
+
+    assert [operation[0] for operation in operations.mock_calls] == ["send", "delete"]
+    sent = context.bot.send_message.await_args.kwargs
+    assert sent["message_thread_id"] == 42
+    assert "Keep this explanation" in sent["text"]
+    assert f"]({fixed})" in sent["text"]
+    assert f"]({clean})" in sent["text"]
+    assert f"]({original})" in sent["text"]
+
+
 def test_instagram_rotating_params_message_delivers_clean_links_before_deleting_original(monkeypatch):
     monkeypatch.setattr(bot, "IG_CACHE_BUST", False)
     original = (

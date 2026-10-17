@@ -59,6 +59,9 @@ _PRESERVE = frozenset({
 _CANONICAL_POST_PATH = re.compile(
     r"^/(?P<username>[A-Za-z0-9._]+/)?(?:p|reel|reels|tv)/[A-Za-z0-9_-]+/?$"
 )
+_CANONICAL_STORY_PATH = re.compile(
+    r"^/stories/(?P<username>[A-Za-z0-9._]+)/[1-9][0-9]*/?$"
+)
 _CANONICAL_ORIGIN_HOSTS = frozenset({
     "instagram.com",
     "www.instagram.com",
@@ -72,10 +75,10 @@ _MAX_IMG_INDEX = 2_147_483_647
 
 
 class _InstagramCleaner(AggressiveCleaner):
-    """Use path-aware query removal only for first-party public post permalinks."""
+    """Use path-aware query removal for first-party post and single-story permalinks."""
 
     def clean(self, url: str) -> str:
-        canonical = self._clean_canonical_post(url)
+        canonical = self._clean_canonical_permalink(url)
         if canonical is not None:
             return canonical
         # Proxy URLs, special routes, malformed authorities and other paths keep
@@ -83,8 +86,8 @@ class _InstagramCleaner(AggressiveCleaner):
         return super().clean(url)
 
     @staticmethod
-    def _clean_canonical_post(url: str) -> str | None:
-        # Match the bot's URL intake guard before applying the broader policy.
+    def _clean_canonical_permalink(url: str) -> str | None:
+        # Match the bot's URL intake guard before applying the path-scoped policy.
         # Invalid inputs fall back to the established per-key cleaner.
         if re.search(r"[\x00-\x20\x7f\\]", url) or re.search(r"%(?![0-9a-fA-F]{2})", url):
             return None
@@ -110,6 +113,15 @@ class _InstagramCleaner(AggressiveCleaner):
             ):
                 return None
         except ValueError:
+            return None
+
+        story_match = _CANONICAL_STORY_PATH.fullmatch(parsed.path)
+        if story_match is not None:
+            story_username = story_match.group("username").lower()
+            if story_username not in _RESERVED_PREFIXES and story_username != "highlights":
+                # The account and numeric ID form the canonical story identity;
+                # no query selector is retained.
+                return url.split("?", 1)[0].split("#", 1)[0]
             return None
 
         path_match = _CANONICAL_POST_PATH.fullmatch(parsed.path)

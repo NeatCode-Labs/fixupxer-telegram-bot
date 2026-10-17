@@ -22,6 +22,54 @@ def test_reported_instagram_stkn_reel_is_cleaned_and_converted(monkeypatch):
     )
 
 
+def test_reported_instagram_story_permalink_is_canonicalized_and_converted(monkeypatch):
+    monkeypatch.setattr(bot, "IG_CACHE_BUST", False)
+    url = (
+        "https://www.instagram.com/stories/theswissdriver/4009766202225767834"
+        "?utm_source=ig_story_item_share&srtk=dGdueTJsMTdoYm9u"
+    )
+    clean = "https://www.instagram.com/stories/theswissdriver/4009766202225767834"
+    fixed = f"https://{bot.IG_PROXY_ORDER[0]}/stories/theswissdriver/4009766202225767834"
+
+    assert deep_clean(url) == clean
+    assert deep_clean(clean) == clean
+    assert asyncio.run(bot.convert_supported_url(url)) == (
+        bot.PLATFORM_INSTAGRAM,
+        fixed,
+        clean,
+    )
+
+
+def test_instagram_canonical_story_drops_future_query_names_and_fragment():
+    base = "https://www.instagram.com/stories/theswissdriver/4009766202225767834/"
+    url = (
+        f"{base}?utm_source=ig_story_item_share&srtk=tracking"
+        "&futureShareKey=random_value&VRFL=upper_case&%66uture_name=encoded_key"
+        "&img_index=2&story_media_id=456#future=fragment&srtk=fragment"
+    )
+
+    assert deep_clean(url) == base
+    assert deep_clean(base) == base
+
+
+def test_instagram_highlight_route_keeps_existing_selective_query_policy():
+    base = "https://www.instagram.com/stories/Highlights/4009766202225767834/"
+    url = f"{base}?utm_source=share&srtk=keep&story_media_id=456&future_key=keep#slide"
+    expected = f"{base}?srtk=keep&story_media_id=456&future_key=keep#slide"
+
+    assert deep_clean(url) == expected
+    assert deep_clean(expected) == expected
+
+
+def test_instagram_proxy_story_route_keeps_selective_query_policy():
+    base = f"https://{bot.IG_PROXY_ORDER[0]}/stories/user/123/"
+    url = f"{base}?srtk=keep&future_key=keep&exln=tracking#slide"
+    expected = f"{base}?srtk=keep&future_key=keep#slide"
+
+    assert deep_clean(url) == expected
+    assert deep_clean(expected) == expected
+
+
 def test_reported_instagram_exln_reel_is_cleaned_and_converted(monkeypatch):
     monkeypatch.setattr(bot, "IG_CACHE_BUST", False)
     url = "https://www.instagram.com/reel/DeQMt21oZ9Y/?exln=MWQ2dWVhcm1pYndsag=="
@@ -147,6 +195,10 @@ def test_instagram_canonical_origin_accepts_only_http_default_authorities(host):
     assert deep_clean(
         f"https://{host}:443/p/Synthetic/?vrfl=future#fragment"
     ) == expected_https
+    story_base = f"http://{host}:80/stories/CaseSensitive.User_1/123456/"
+    assert deep_clean(f"{story_base}?newFutureKey=x&FUTUREKEY=y#fragment") == story_base
+    secure_story_base = f"https://{host}:443/stories/CaseSensitive.User_1/123456/"
+    assert deep_clean(f"{secure_story_base}?anotherFutureKey=x#fragment") == secure_story_base
 
 
 @pytest.mark.parametrize("path", [
@@ -188,7 +240,13 @@ def test_instagram_canonical_post_keeps_only_one_unambiguous_positive_img_index(
 
 
 @pytest.mark.parametrize("path", [
-    "/stories/Synthetic/123/", "/share/reel/Synthetic/", "/accounts/login/",
+    "/stories/123/", "/stories/Synthetic/", "/stories/Synthetic/not-a-number/",
+    "/stories/Synthetic/0/", "/stories/Synthetic/123/extra",
+    "/stories/Synthetic/001/", "/stories/%75ser/123/", "/stories/Synthetic/%31%32%33/",
+    "/Stories/user/123/", "/stories/highlights/123/", "/stories/Highlights/123/",
+    "/stories/share/123/", "/stories/accounts/123/", "/stories/oauth/123/",
+    "/stories/explore/123/", "/stories/direct/123/", "/stories/stories/123/",
+    "/stories/./123/", "/stories/../123/", "/share/reel/Synthetic/", "/accounts/login/",
     "/accounts/reel/Synthetic/", "/oauth/authorize/", "/oauth/reel/Synthetic/",
     "/explore/tags/example/", "/explore/reel/Synthetic/", "/direct/inbox/",
     "/direct/reel/Synthetic/", "/login/", "/Stories/reel/Synthetic/",
@@ -237,6 +295,15 @@ def test_instagram_special_or_noncanonical_paths_keep_unknown_query_and_fragment
 ])
 def test_instagram_canonical_policy_rejects_unsafe_authorities_and_malformed_urls(url, expected):
     assert deep_clean(url) == expected
+
+
+@pytest.mark.parametrize("authority", [
+    "user@instagram.com", "instagram.com:8443", "sub.instagram.com",
+    "instagram.com:bad", "instagram.com.example.org",
+])
+def test_instagram_story_canonical_rule_rejects_unsafe_authorities(authority):
+    url = f"https://{authority}/stories/user/123/?future_name=value#fragment"
+    assert deep_clean(url) == url
 
 
 def test_instagram_share_keys_duplicates_and_encoding_keep_exact_key_policy():
