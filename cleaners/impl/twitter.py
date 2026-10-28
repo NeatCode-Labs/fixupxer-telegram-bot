@@ -1,5 +1,8 @@
-"""Twitter/X cleaner — 99 tracking params + 11 preserve params (parity with app)."""
+"""Twitter/X cleaner with path-scoped canonical cleanup for first-party posts."""
 from __future__ import annotations
+
+import re
+import urllib.parse
 
 from ..base import CleanerCategory
 from ._base import AggressiveCleaner
@@ -59,7 +62,72 @@ _PRESERVE = frozenset({
     "include_mute_edge", "include_can_dm",
 })
 
-TwitterCleaner = AggressiveCleaner(
+_CANONICAL_POST_PATH = re.compile(
+    r"^/(?:[A-Za-z0-9_]{1,15}/status|i/web/status)/[1-9][0-9]*"
+    r"(?:/(?:photo|video)/[1-9][0-9]*)?/?$"
+)
+_CANONICAL_ORIGIN_HOSTS = frozenset({
+    "x.com",
+    "www.x.com",
+    "mobile.x.com",
+    "m.x.com",
+    "twitter.com",
+    "www.twitter.com",
+    "mobile.twitter.com",
+    "m.twitter.com",
+})
+
+
+class _TwitterCleaner(AggressiveCleaner):
+    """Canonicalize complete first-party post links; selectively clean others."""
+
+    def clean(self, url: str) -> str:
+        canonical = self._clean_canonical_permalink(url)
+        if canonical is not None:
+            return canonical
+        # Proxies, search/profile routes, malformed authorities, and incomplete
+        # post paths keep the established exact-key cleanup and preserve fragments.
+        return super().clean(url)
+
+    def _clean_canonical_permalink(self, url: str) -> str | None:
+        # Match the cleaner intake guard before applying a path-wide query policy.
+        if re.search(r"[\x00-\x20\x7f\\]", url) or re.search(r"%(?![0-9a-fA-F]{2})", url):
+            return None
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            scheme = parsed.scheme.lower()
+            if (
+                scheme not in {"http", "https"}
+                or parsed.username is not None
+                or parsed.password is not None
+            ):
+                return None
+            host = (parsed.hostname or "").lower()
+            if host not in _CANONICAL_ORIGIN_HOSTS:
+                return None
+            default_port = 80 if scheme == "http" else 443
+            port = parsed.port
+            if port not in (None, default_port):
+                return None
+            authority = parsed.netloc.lower()
+            expected_authority = f"{host}:{port}" if port is not None else host
+            if authority != expected_authority:
+                return None
+        except ValueError:
+            return None
+
+        if not _CANONICAL_POST_PATH.fullmatch(parsed.path):
+            return None
+
+        kept = [
+            pair for pair in parsed.query.split("&")
+            if pair.partition("=")[0] in self._preserve
+        ] if parsed.query else []
+        base = url.split("?", 1)[0].split("#", 1)[0]
+        return f"{base}?{'&'.join(kept)}" if kept else base
+
+
+TwitterCleaner = _TwitterCleaner(
     id="twitter",
     category=CleanerCategory.SOCIAL_MEDIA,
     domains=("twitter.com", "x.com", "fixupx.com", "fxtwitter.com", "vxtwitter.com"),

@@ -265,6 +265,26 @@ def test_instagram_rotating_params_message_delivers_clean_links_before_deleting_
     assert f"]({original})" in sent["text"]  # Explicit original link remains available.
 
 
+def test_x_rotating_params_message_delivers_clean_links_before_deleting_original():
+    original = "https://x.com/alice/status/123?a=omnycujSk431o0Kde_8&s=19"
+    clean = "https://x.com/alice/status/123"
+    fixed = "https://fixupx.com/alice/status/123"
+    update, context = _incoming(f"Keep this explanation {original}", thread_id=42)
+    operations = Mock()
+    operations.attach_mock(context.bot.send_message, "send")
+    operations.attach_mock(update.message.delete, "delete")
+
+    _run(bot.process_message(update, context))
+
+    assert [operation[0] for operation in operations.mock_calls] == ["send", "delete"]
+    sent = context.bot.send_message.await_args.kwargs
+    assert sent["message_thread_id"] == 42
+    assert "Keep this explanation" in sent["text"]
+    assert f"]({fixed})" in sent["text"]
+    assert f"]({clean})" in sent["text"]
+    assert f"]({original})" in sent["text"]
+
+
 @pytest.mark.parametrize("text", ["No link here", "https://example.com/already-clean"])
 def test_messages_with_nothing_to_process_are_untouched(text):
     update, context = _incoming(text)

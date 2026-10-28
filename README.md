@@ -6,6 +6,10 @@ A Telegram bot that removes known tracking parameters from URLs and converts X/T
   <img src="fixupxer_round.png" alt="FixupXer Bot Logo" width="150">
 </p>
 
+## Changes in 0.4.4 (2026-10-28)
+
+On first-party X/Twitter post permalinks shaped as `/{username}/status/{id}` or `/i/web/status/{id}`, including `/photo/{n}` and `/video/{n}` selectors, the bot now removes rotating query parameters and fragments. The existing functional query-parameter allowlist is retained. Search/profile and other special routes, plus proxy hosts, keep selective cleanup and preserve unknown parameters and fragments.
+
 ## Changes in 0.4.3 (2026-10-17)
 
 On first-party Instagram hosts, a complete single-story URL shaped as `/stories/{username}/{positive-id}` is canonicalized by removing its entire query and fragment, including newly named share parameters. Highlights, other special or incomplete routes, and proxy hosts keep the existing selective query cleanup.
@@ -41,7 +45,7 @@ At the time of 0.3.2, unknown and functional parameters, such as `img_index` and
 ## ✨ Features
 
 - 🔄 **Automatic Link Conversion**: Cleans and converts X/Twitter, Instagram and TikTok links for improved embeds; Facebook receives tracking removal only
-- 🧹 **Tracking Removal**: Removes known platform tracking parameters and generic UTM/click IDs while preserving unknown or functional URL parameters, with scoped canonical cleanup for first-party Instagram posts and single Stories; a valid carousel selector is retained on posts
+- 🧹 **Tracking Removal**: Removes known platform tracking parameters and generic UTM/click IDs while preserving unknown or functional URL parameters, with scoped canonical cleanup for first-party Instagram posts, single Stories and X/Twitter posts; Instagram carousel selectors and the existing X functional query allowlist are retained
 - 🔁 **Auto‑healing Instagram & TikTok proxies**: Health‑checks each candidate's OpenGraph tags before replying, falls back through the configured list, opens a circuit breaker on consistent failures
 - 🎯 **Prefers direct‑serving proxies**: A proxy that 302s back to `instagram.com` (common for `/reel/` paths) is only used as a last resort — the bot keeps probing for a proxy that serves the embed itself, because Telegram doesn't render previews for plain `instagram.com` links
 - ♻️ **Migrates recognised legacy proxy URLs**: Known legacy Instagram and TikTok hosts can be redirected to the configured active roster; retired unsafe frontends are excluded
