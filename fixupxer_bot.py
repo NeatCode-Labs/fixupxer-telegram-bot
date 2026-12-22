@@ -958,7 +958,19 @@ async def _media_is_video(client, media_url: str) -> bool:
 
 @contextlib.asynccontextmanager
 async def _probe_stream(client, url: str, *, headers: dict):
-    """Follow at most three redirects, enforcing SSRF checks on every hop."""
+    """Follow at most three redirects, enforcing SSRF checks on every hop.
+
+    Yields ``(response, redirected)`` when called via ``_probe_stream_with_meta``;
+    ``_probe_stream`` itself yields ``response`` for backwards compatibility.
+    """
+    async with _probe_stream_with_meta(client, url, headers=headers) as (response, _redirected):
+        yield response
+
+
+@contextlib.asynccontextmanager
+async def _probe_stream_with_meta(client, url: str, *, headers: dict):
+    """Follow at most three redirects, yielding (response, was_redirected)."""
+    redirected = False
     for redirects in range(4):
         _validate_probe_url(url)
         async with client.stream("GET", url, headers=headers, follow_redirects=False) as response:
@@ -966,8 +978,9 @@ async def _probe_stream(client, url: str, *, headers: dict):
                 if redirects == 3:
                     raise ValueError("Probe redirect limit exceeded")
                 url = urllib.parse.urljoin(url, response.headers["location"])
+                redirected = True
                 continue
-            yield response
+            yield response, redirected
             return
 
 
@@ -1024,7 +1037,13 @@ def _is_allowed_proxy_host(platform_name: str, proxy: str, final_host: str) -> b
 
 
 def _is_valid_html_destination(
-    platform_name: str, proxy: str, request_host: str, input_path: str, final_url: str,
+    platform_name: str,
+    proxy: str,
+    request_host: str,
+    input_path: str,
+    final_url: str,
+    *,
+    redirected: bool = False,
 ) -> bool:
     """Verify final HTML destination host, path, and resource identity (proxy and origin)."""
     try:
@@ -1061,15 +1080,22 @@ def _is_valid_html_destination(
         return False
 
     if platform_name == "tiktok" and req_id is None:
-        # Short TikTok links (vm./vt. or /t/...) that redirect must land on a
-        # canonical media resource (/@user/video/<id> or /photo/<id>), never a
-        # profile, homepage, discover feed or arbitrary path.
+        # Short TikTok links (vm./vt. or /t/...) that redirect (even on the same
+        # host/path with a new query/fragment) must land on a canonical media
+        # resource (/@user/video/<id> or /photo/<id>). Only direct non-redirected
+        # 200 responses at the exact requested short URL pass without fin_id.
         req_low = request_host.lower().rstrip(".")
         is_short = req_low.startswith(("vm.", "vt.")) or bool(
             _TT_SHORT_T_PATH_RE.fullmatch(input_path or "")
         )
-        same_short_target = final_host == req_low and final_path == (input_path or "/")
-        if is_short and not same_short_target and fin_id is None:
+        direct_same_url = (
+            not redirected
+            and final_host == req_low
+            and final_path == (input_path or "/")
+            and not parsed.query
+            and not parsed.fragment
+        )
+        if is_short and not direct_same_url and fin_id is None:
             return False
     return True
 
@@ -1353,9 +1379,9 @@ class _ProxyHealthChecker:
         # Stream raw bytes with identity encoding: neither a large media body
         # nor a compressed HTML bomb is buffered in RAM. Cancellation unwinds
         # this context (and any nested video probe), closing their responses.
-        async with _probe_stream(
+        async with _probe_stream_with_meta(
             client, url, headers={"Accept-Encoding": "identity"},
-        ) as response:
+        ) as (response, redirected):
             final_url = str(response.url)
             if response.status_code in (404, 410):
                 return False, None, final_url, False
@@ -1376,7 +1402,7 @@ class _ProxyHealthChecker:
                     og_url = _has_og_media(page)
                     passed = og_url is not None
                     if passed and not _is_valid_html_destination(
-                        self._name, proxy, host, path, final_url,
+                        self._name, proxy, host, path, final_url, redirected=redirected,
                     ):
                         passed = False
                         og_url = None

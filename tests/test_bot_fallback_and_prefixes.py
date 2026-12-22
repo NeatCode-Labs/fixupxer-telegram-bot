@@ -220,6 +220,8 @@ def test_tiktok_allowed_prefixes_preserved_in_retry_targets(url: str, expected_p
     ("tiktok", "tnktok.com", "vm.tnktok.com", "/ZM1/", "https://www.tiktok.com/discover"),
     ("tiktok", "tnktok.com", "vm.tnktok.com", "/ZM1/", "https://www.tiktok.com/@someone"),
     ("tiktok", "tnktok.com", "vm.tnktok.com", "/ZM1/", "https://tnktok.com/t/other"),
+    ("tiktok", "tnktok.com", "vm.tnktok.com", "/ZM1/", "https://vm.tnktok.com/ZM1/?view=1"),
+    ("tiktok", "tnktok.com", "vm.tnktok.com", "/ZM1/", "https://vm.tnktok.com/ZM1/#frag"),
 ])
 def test_strict_proxy_resource_and_host_allowlist_rejects_and_never_caches_positive(
     monkeypatch, platform_name: str, proxy: str, host: str, path: str, bad_dest: str,
