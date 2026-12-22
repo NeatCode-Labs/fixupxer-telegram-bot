@@ -246,6 +246,22 @@ def test_general_cleaner_respects_platform_functional_exceptions(url: str, expec
         "https://amazon.com/dp/B08N5WRWNWextra?custom=keep&tag=x",
         "https://amazon.com/dp/B08N5WRWNWextra?custom=keep",
     ),
+    (
+        "https://amzn.to/ABCDEF1234?tag=x",
+        "https://amzn.to/ABCDEF1234",
+    ),
+    (
+        "https://www.amazon.com/wishlist/ABCDEF1234?tag=x&keep=1",
+        "https://www.amazon.com/wishlist/ABCDEF1234?keep=1",
+    ),
+    (
+        "https://www.amazon.com/stores/ABCDEF1234?tag=x&keep=1#section",
+        "https://www.amazon.com/stores/ABCDEF1234?keep=1#section",
+    ),
+    (
+        "https://www.amazon.de/gp/product/B08N5WRWNW/ref=abc?custom=1&tag=x#top",
+        "https://www.amazon.de/dp/B08N5WRWNW?custom=1#top",
+    ),
 ])
 def test_special_platform_routes_preserve_functional_components(url: str, expected: str) -> None:
     assert deep_clean(url) == expected

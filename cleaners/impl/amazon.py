@@ -58,12 +58,13 @@ _PRESERVE = frozenset({
     "sort", "lo", "fs",
 })
 
-# Order matters: `/dp/<asin>` is the canonical form; falls back to looser patterns.
+# Order matters: only explicit Amazon product path patterns canonicalize to `/dp/<ASIN>`.
+# Broad single-segment matching is omitted so short links (`amzn.to`), `/wishlist/`,
+# `/stores/`, and arbitrary 10-char path segments are never misclassified as ASINs.
 _ASIN_PATTERNS = [
     re.compile(r"/dp/([A-Z0-9]{10})(?:/|$)"),
     re.compile(r"/gp/product/([A-Z0-9]{10})(?:/|$)"),
     re.compile(r"/exec/obidos/ASIN/([A-Z0-9]{10})(?:/|$)"),
-    re.compile(r"/([A-Z0-9]{10})(?:/|\?|$)"),
 ]
 
 class _AmazonCleaner(UrlCleaner):
