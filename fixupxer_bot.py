@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import asyncio
 import collections
+import collections.abc
 import concurrent.futures
 import contextlib
 import ipaddress
@@ -11,8 +12,10 @@ import re
 import secrets
 import socket
 import sqlite3
+import threading
 import time
 import urllib.parse
+import weakref
 from dataclasses import dataclass, replace
 from html import escape as html_escape
 
@@ -32,6 +35,7 @@ from telegram.error import (
 )
 from telegram.ext import (
     Application,
+    BaseUpdateProcessor,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
@@ -169,13 +173,68 @@ def _parse_proxy_order(
     return proxies or list(default)
 
 
+_DELETE_TOKEN_TTL_SECONDS = 24 * 60 * 60
+
+
+class _FallbackTTLDict(collections.abc.MutableMapping):
+    """Bounded in-memory TTL dict exposing plain values when cachetools is absent."""
+
+    def __init__(self, maxsize: int, ttl: float) -> None:
+        self.maxsize = maxsize
+        self.ttl = ttl
+        self._data: collections.OrderedDict = collections.OrderedDict()
+
+    def _prune(self, now: float | None = None) -> None:
+        now = time.monotonic() if now is None else now
+        expired = [k for k, (_, exp) in self._data.items() if exp <= now]
+        for k in expired:
+            self._data.pop(k, None)
+
+    def __getitem__(self, key):
+        now = time.monotonic()
+        entry = self._data.get(key)
+        if entry is None:
+            raise KeyError(key)
+        value, exp = entry
+        if exp <= now:
+            self._data.pop(key, None)
+            raise KeyError(key)
+        self._data.move_to_end(key)
+        return value
+
+    def __setitem__(self, key, value) -> None:
+        now = time.monotonic()
+        self._prune(now)
+        self._data[key] = (value, now + self.ttl)
+        self._data.move_to_end(key)
+        while len(self._data) > self.maxsize:
+            self._data.popitem(last=False)
+
+    def __delitem__(self, key) -> None:
+        del self._data[key]
+
+    def __iter__(self):
+        self._prune()
+        return iter(list(self._data.keys()))
+
+    def __len__(self) -> int:
+        self._prune()
+        return len(self._data)
+
+    def clear(self) -> None:
+        self._data.clear()
+
+
 # In-memory read-cache for /delete authorisation. SQLite (delete_tokens
-# table) is the source of truth; this dict avoids a DB hit on every
-# /delete. Bounded LRU prevents unbounded growth on long-running deploys.
+# table) is the source of truth; this map avoids a DB hit on every /delete
+# while matching the 24-hour SQLite token lifetime. Values remain plain int
+# user_ids.
 if _cachetools is not None:
-    user_message_map: dict = _cachetools.LRUCache(maxsize=5000)
+    user_message_map: collections.abc.MutableMapping = _cachetools.TTLCache(
+        maxsize=5000, ttl=_DELETE_TOKEN_TTL_SECONDS,
+    )
 else:
-    user_message_map = collections.OrderedDict()
+    user_message_map = _FallbackTTLDict(maxsize=5000, ttl=_DELETE_TOKEN_TTL_SECONDS)
 
 BOT_ADMINS: list[int] = _parse_int_csv(os.environ.get("FIXUPXER_ADMINS"), "FIXUPXER_ADMINS")
 
@@ -305,6 +364,12 @@ def _trim_url_trail(url: str) -> str:
 
 # ------------------------ DATABASE LAYER -----------------------------
 
+# Serializes SQLite writer/DDL operations inside sync functions executed via
+# asyncio.to_thread. Never acquired across awaits or Telegram API calls.
+_DB_LOCK = threading.Lock()
+_DB_SCHEMA_VERSION = 1
+
+
 def _db_path() -> str:
     # FIXUPXER_DB_PATH lets Docker/compose mount a volume at e.g. /data/bot_stats.db
     # without baking that path into the image.
@@ -315,17 +380,14 @@ def _db_path() -> str:
 
 
 def _db_connect():
-    """Open a fresh SQLite connection with WAL mode and foreign keys.
+    """Open a fresh SQLite connection with busy timeout and foreign keys.
 
-    A fresh connection per call keeps the implementation simple and avoids
-    threading hazards when callers run via asyncio.to_thread. The actual cost
-    (sub-millisecond on local fs) is dwarfed by the surrounding I/O.
+    WAL mode and initial file permissions (0o600) are applied once in
+    init_db() rather than on every per-operation connection.
     """
-    # New databases get private permissions; existing databases are preserved.
-    descriptor = os.open(_db_path(), os.O_CREAT | os.O_RDWR, 0o600)
-    os.close(descriptor)
-    conn = sqlite3.connect(_db_path())
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn = sqlite3.connect(_db_path(), timeout=15.0)
+    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
@@ -365,6 +427,8 @@ CREATE TABLE IF NOT EXISTS delete_tokens (
     PRIMARY KEY (chat_id, bot_message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_delete_tokens_ts ON delete_tokens(ts);
+CREATE INDEX IF NOT EXISTS idx_conversions_chat_id ON conversions(chat_id);
+CREATE INDEX IF NOT EXISTS idx_conversions_user_id ON conversions(user_id);
 """
 
 
@@ -373,79 +437,99 @@ def init_db() -> None:
     if STATS_DISABLED:
         logger.info("FIXUPXER_DISABLE_STATS=1 — skipping database initialization")
         return
-    conn = _db_connect()
-    try:
-        conn.executescript(_DB_SCHEMA)
-        conn.commit()
-    finally:
-        conn.close()
+    with _DB_LOCK:
+        # New databases get private permissions; existing databases are preserved.
+        descriptor = os.open(_db_path(), os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(descriptor)
+        conn = _db_connect()
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(_DB_SCHEMA)
+            current_version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if current_version < _DB_SCHEMA_VERSION:
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_conversions_chat_id ON conversions(chat_id)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_conversions_user_id ON conversions(user_id)"
+                )
+                conn.execute(f"PRAGMA user_version = {_DB_SCHEMA_VERSION}")
+            conn.commit()
+        finally:
+            conn.close()
     logger.info("Database initialised at %s", _db_path())
 
 
 def _track_user_sync(user_id, username, first_name, last_name) -> None:
-    conn = _db_connect()
-    try:
-        conn.execute(
-            "INSERT INTO users (user_id, username, first_name, last_name) "
-            "VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(user_id) DO UPDATE SET "
-            "  username = excluded.username, "
-            "  first_name = excluded.first_name, "
-            "  last_name = excluded.last_name, "
-            "  last_active = CURRENT_TIMESTAMP",
-            (user_id, username, first_name, last_name),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    with _DB_LOCK:
+        conn = _db_connect()
+        try:
+            conn.execute(
+                "INSERT INTO users (user_id, username, first_name, last_name) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET "
+                "  username = excluded.username, "
+                "  first_name = excluded.first_name, "
+                "  last_name = excluded.last_name, "
+                "  last_active = CURRENT_TIMESTAMP",
+                (user_id, username, first_name, last_name),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def _track_chat_sync(chat_id, chat_title, chat_type) -> None:
-    conn = _db_connect()
-    try:
-        conn.execute(
-            "INSERT INTO chats (chat_id, chat_title, chat_type) "
-            "VALUES (?, ?, ?) "
-            "ON CONFLICT(chat_id) DO UPDATE SET "
-            "  chat_title = excluded.chat_title, "
-            "  last_active = CURRENT_TIMESTAMP",
-            (chat_id, chat_title, chat_type),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    with _DB_LOCK:
+        conn = _db_connect()
+        try:
+            conn.execute(
+                "INSERT INTO chats (chat_id, chat_title, chat_type) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT(chat_id) DO UPDATE SET "
+                "  chat_title = excluded.chat_title, "
+                "  last_active = CURRENT_TIMESTAMP",
+                (chat_id, chat_title, chat_type),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def _track_conversion_sync(user_id, chat_id, original_url, converted_url) -> None:
-    conn = _db_connect()
-    try:
-        conn.execute(
-            "INSERT INTO conversions (user_id, chat_id, original_url, converted_url) "
-            "VALUES (?, ?, ?, ?)",
-            # Keep the schema and old rows compatible, but new statistics need
-            # only identity/time/counts, not the contents of users' links.
-            (user_id, chat_id, None, None),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    with _DB_LOCK:
+        conn = _db_connect()
+        try:
+            conn.execute(
+                "INSERT INTO conversions (user_id, chat_id, original_url, converted_url) "
+                "VALUES (?, ?, ?, ?)",
+                # Keep the schema and old rows compatible, but new statistics need
+                # only identity/time/counts, not the contents of users' links.
+                (user_id, chat_id, None, None),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def _delete_token_save_sync(bot_msg_id, chat_id, user_id) -> None:
-    conn = _db_connect()
-    try:
-        # Opportunistic cleanup: drop tokens older than 24 hours.
-        conn.execute(
-            "DELETE FROM delete_tokens WHERE ts < strftime('%s','now') - 86400"
-        )
-        conn.execute(
-            "INSERT OR REPLACE INTO delete_tokens (bot_message_id, chat_id, user_id) "
-            "VALUES (?, ?, ?)",
-            (bot_msg_id, chat_id, user_id),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    with _DB_LOCK:
+        conn = _db_connect()
+        try:
+            # Opportunistic cleanup: drop tokens older than 24 hours.
+            conn.execute(
+                "DELETE FROM delete_tokens "
+                "WHERE ts < CAST(strftime('%s','now') AS INTEGER) - ?",
+                (_DELETE_TOKEN_TTL_SECONDS,),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO delete_tokens (bot_message_id, chat_id, user_id) "
+                "VALUES (?, ?, ?)",
+                (bot_msg_id, chat_id, user_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def _delete_token_lookup_sync(chat_id, bot_msg_id) -> int | None:
@@ -453,8 +537,9 @@ def _delete_token_lookup_sync(chat_id, bot_msg_id) -> int | None:
     try:
         cursor = conn.execute(
             "SELECT user_id FROM delete_tokens "
-            "WHERE chat_id = ? AND bot_message_id = ?",
-            (chat_id, bot_msg_id),
+            "WHERE chat_id = ? AND bot_message_id = ? "
+            "AND ts >= CAST(strftime('%s','now') AS INTEGER) - ?",
+            (chat_id, bot_msg_id, _DELETE_TOKEN_TTL_SECONDS),
         )
         row = cursor.fetchone()
         return row[0] if row else None
@@ -463,15 +548,16 @@ def _delete_token_lookup_sync(chat_id, bot_msg_id) -> int | None:
 
 
 def _delete_token_remove_sync(chat_id, bot_msg_id) -> None:
-    conn = _db_connect()
-    try:
-        conn.execute(
-            "DELETE FROM delete_tokens WHERE chat_id = ? AND bot_message_id = ?",
-            (chat_id, bot_msg_id),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    with _DB_LOCK:
+        conn = _db_connect()
+        try:
+            conn.execute(
+                "DELETE FROM delete_tokens WHERE chat_id = ? AND bot_message_id = ?",
+                (chat_id, bot_msg_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
 
 async def track_user(user) -> None:
@@ -820,7 +906,8 @@ async def _get_probe_http_client():
         return _probe_http_client
     if _httpx is None or _httpcore is None:
         return None
-    transport = _SafeAsyncHTTPTransport(verify=True)
+    limits = _httpx.Limits(max_connections=32, max_keepalive_connections=16)
+    transport = _SafeAsyncHTTPTransport(verify=True, limits=limits)
     _probe_http_client = _httpx.AsyncClient(
         transport=transport,
         timeout=_IG_HTTP_TIMEOUT,
@@ -1009,41 +1096,100 @@ class _ProxyHealthChecker:
 
     def circuit_get(self, proxy: str) -> dict:
         return self._circuit.setdefault(
-            proxy, {"state": "closed", "opened_ts": 0.0, "fails": []}
+            proxy,
+            {
+                "state": "closed",
+                "opened_ts": 0.0,
+                "fails": [],
+                "probe_in_flight": False,
+                "last_transition_ts": 0.0,
+            },
         )
 
-    def circuit_record_fail(self, proxy: str) -> None:
-        """Record a failure; open the circuit if 5 fails happen within 60 s."""
-        now = time.time()
+    def circuit_record_fail(
+        self, proxy: str, *, start_ts: float | None = None, is_half_open: bool = False,
+    ) -> None:
+        """Record a proxy failure; immediately re-open on half-open failure."""
+        now = time.monotonic()
         c = self.circuit_get(proxy)
+        if start_ts is not None and start_ts < c["last_transition_ts"]:
+            return
+        if is_half_open or c["state"] == "half_open":
+            c["state"] = "open"
+            c["opened_ts"] = now
+            c["fails"] = []
+            c["probe_in_flight"] = False
+            c["last_transition_ts"] = now
+            logger.warning(
+                "%s proxy %s circuit RE-OPENED (half-open probe failed)",
+                self._name, proxy,
+            )
+            return
         c["fails"] = [t for t in c["fails"] if now - t <= _IG_CIRCUIT_FAIL_WINDOW]
         c["fails"].append(now)
         if len(c["fails"]) >= _IG_CIRCUIT_FAIL_THRESHOLD and c["state"] != "open":
             c["state"] = "open"
             c["opened_ts"] = now
             c["fails"] = []
+            c["probe_in_flight"] = False
+            c["last_transition_ts"] = now
             logger.warning(
                 "%s proxy %s circuit OPEN (>=5 fails in 60s)", self._name, proxy,
             )
 
-    def circuit_record_ok(self, proxy: str) -> None:
+    def circuit_record_ok(self, proxy: str, *, start_ts: float | None = None) -> None:
+        now = time.monotonic()
         c = self.circuit_get(proxy)
+        if start_ts is not None and start_ts < c["last_transition_ts"]:
+            return
         if c["state"] != "closed":
             logger.info("%s proxy %s circuit CLOSED (recovered)", self._name, proxy)
         c["state"] = "closed"
         c["opened_ts"] = 0.0
         c["fails"] = []
+        c["probe_in_flight"] = False
+        c["last_transition_ts"] = now
 
     def circuit_should_skip(self, proxy: str) -> bool:
-        """Return True if the breaker is open and the cool-down hasn't elapsed."""
+        """Read-only check whether the proxy is ineligible right now.
+
+        Never mutates state; exclusive half-open ownership is acquired right
+        before an actual network probe in _try_begin_probe().
+        """
         c = self.circuit_get(proxy)
-        if c["state"] != "open":
+        state = c["state"]
+        if state == "closed":
             return False
-        if time.time() - c["opened_ts"] >= _IG_CIRCUIT_OPEN_SECONDS:
-            # Half-open: allow next probe to decide.
-            c["state"] = "half_open"
-            return False
-        return True
+        if state == "half_open":
+            return bool(c["probe_in_flight"])
+        # state == "open"
+        if c["probe_in_flight"]:
+            return True
+        return time.monotonic() - c["opened_ts"] < _IG_CIRCUIT_OPEN_SECONDS
+
+    def _try_begin_probe(self, proxy: str) -> tuple[bool, bool, float]:
+        """Acquire probe eligibility and exclusive half-open ownership if due.
+
+        Returns (allowed, is_half_open_owner, start_ts).
+        """
+        now = time.monotonic()
+        c = self.circuit_get(proxy)
+        state = c["state"]
+        if state == "closed":
+            return True, False, now
+        if state == "open":
+            if now - c["opened_ts"] >= _IG_CIRCUIT_OPEN_SECONDS and not c["probe_in_flight"]:
+                c["state"] = "half_open"
+                c["probe_in_flight"] = True
+                c["last_transition_ts"] = now
+                return True, True, now
+            return False, False, now
+        # state == "half_open"
+        if not c["probe_in_flight"]:
+            c["probe_in_flight"] = True
+            c["last_transition_ts"] = now
+            return True, True, now
+        return False, False, now
 
     # ---- event log ----
 
@@ -1108,7 +1254,7 @@ class _ProxyHealthChecker:
     # ---- probe ----
 
     async def probe(
-        self, proxy: str, path: str, host: str | None = None,
+        self, proxy: str, path: str, host: str | None = None, *, bypass_cache: bool = False,
     ) -> tuple[bool, str | None, str | None]:
         """Probe a proxy for embed availability at ``path``.
 
@@ -1119,63 +1265,84 @@ class _ProxyHealthChecker:
         detect when a proxy 302s away to the origin site so it can prefer a
         proxy that serves the embed itself. Result is cached for the checker's
         TTL. Concurrent callers for the same key share the probe via an
-        asyncio.Event (thundering-herd dedup).
+        asyncio.Event (thundering-herd dedup). When the circuit breaker is
+        open/half_open, the cache is bypassed so stale hits never close it.
         """
         host = host or proxy
         cache_key = (host, path)
+        circuit_state = self.circuit_get(proxy)["state"]
+        needs_recovery_probe = circuit_state in ("open", "half_open")
 
-        cached = self._cache_get(cache_key)
-        if cached is not None:
-            return cached["passed"], cached.get("og_url"), cached.get("final_url")
-
-        inflight = self._inflight.get(cache_key)
-        if inflight is not None:
-            await inflight.wait()
+        if not bypass_cache and not needs_recovery_probe:
             cached = self._cache_get(cache_key)
             if cached is not None:
                 return cached["passed"], cached.get("og_url"), cached.get("final_url")
+
+            inflight = self._inflight.get(cache_key)
+            if inflight is not None:
+                await inflight.wait()
+                cached = self._cache_get(cache_key)
+                if cached is not None:
+                    return cached["passed"], cached.get("og_url"), cached.get("final_url")
+                return False, None, None
+
+        allowed, is_half_open_owner, start_ts = self._try_begin_probe(proxy)
+        if not allowed:
             return False, None, None
 
         event = asyncio.Event()
-        self._inflight[cache_key] = event
+        if cache_key not in self._inflight:
+            self._inflight[cache_key] = event
         try:
             passed = False
             og_url: str | None = None
             final_url: str | None = None
+            proxy_failed = True
             try:
-                passed, og_url, final_url = await asyncio.wait_for(
+                passed, og_url, final_url, proxy_failed = await asyncio.wait_for(
                     self._probe_uncached(proxy, path, host),
                     timeout=_IG_PROBE_TOTAL_TIMEOUT,
                 )
             except Exception as e:  # noqa: BLE001 - any failure = proxy didn't serve
+                proxy_failed = True
                 _log_evt(
                     f"{self._name}_probe_error", proxy=proxy, error_type=type(e).__name__,
                 )
 
             if passed:
-                self.circuit_record_ok(proxy)
+                self.circuit_record_ok(proxy, start_ts=start_ts)
                 self.record_event(proxy, "ok")
-            else:
-                self.circuit_record_fail(proxy)
+            elif proxy_failed:
+                self.circuit_record_fail(
+                    proxy, start_ts=start_ts, is_half_open=is_half_open_owner,
+                )
                 self.record_event(proxy, "fail")
 
             self._cache_set(cache_key, passed, og_url, final_url)
             return passed, og_url, final_url
         finally:
+            if is_half_open_owner:
+                self.circuit_get(proxy)["probe_in_flight"] = False
             event.set()
-            self._inflight.pop(cache_key, None)
+            if self._inflight.get(cache_key) is event:
+                self._inflight.pop(cache_key, None)
 
     async def _probe_uncached(
         self, proxy: str, path: str, host: str,
-    ) -> tuple[bool, str | None, str | None]:
-        """Run the complete HTTP chain within ``probe``'s shared time budget."""
+    ) -> tuple[bool, str | None, str | None, bool]:
+        """Run the complete HTTP chain within ``probe``'s shared time budget.
+
+        Returns (passed, og_url, final_url, proxy_failed). HTTP 404/410 signals
+        missing/private user content rather than a proxy outage (proxy_failed=False).
+        """
         url = f"https://{host}{path}"
         passed = False
         og_url: str | None = None
         final_url: str | None = None
+        proxy_failed = True
         client = await _get_probe_http_client()
         if client is None:
-            return False, None, None
+            return False, None, None, True
 
         # Stream raw bytes with identity encoding: neither a large media body
         # nor a compressed HTML bomb is buffered in RAM. Cancellation unwinds
@@ -1184,12 +1351,15 @@ class _ProxyHealthChecker:
             client, url, headers={"Accept-Encoding": "identity"},
         ) as response:
             final_url = str(response.url)
+            if response.status_code in (404, 410):
+                return False, None, final_url, False
             if response.status_code in (200, 206):
                 ct = response.headers.get("content-type", "").lower()
                 if ct.startswith(("image/", "video/")):
                     og_url = final_url
                     final_url = url
                     passed = True
+                    proxy_failed = False
                 elif response.headers.get("content-encoding", "identity").lower() in ("", "identity"):
                     body = bytearray()
                     async for chunk in response.aiter_raw(chunk_size=4096):
@@ -1213,7 +1383,8 @@ class _ProxyHealthChecker:
                                 passed = False
                                 og_url = None
                                 _log_evt(f"{self._name}_probe_bad_video", proxy=proxy)
-        return passed, og_url, final_url
+                    proxy_failed = not passed
+        return passed, og_url, final_url, proxy_failed
 
 
 _IG_HEALTH = _ProxyHealthChecker("ig", IG_HEALTH_TTL_SECONDS)
@@ -1382,15 +1553,16 @@ async def _convert_instagram_async(url: str) -> tuple[str | None, str]:
         domain = (parsed.hostname or "").lower()
         path = parsed.path or "/"
 
+    # Snapshot override once so concurrent /setproxy changes don't cause mixed
+    # candidates/logging inside a single conversion.
+    override = _ig_proxy_override
+
     # Override forces a single proxy (admin escape hatch) — same all-fail
     # policy applies if it doesn't serve.
-    if _ig_proxy_override is not None:
-        candidates: list[str] = [_ig_proxy_override]
+    if override is not None:
+        candidates: list[str] = [override]
     else:
         candidates = [p for p in IG_PROXY_ORDER if not _IG_HEALTH.circuit_should_skip(p)]
-        if not candidates:
-            # Every breaker open — try them all in half-open state.
-            candidates = list(IG_PROXY_ORDER)
 
     if not IG_VERIFY_EMBED:
         # Health checks disabled (deps missing or env opt-out).
@@ -1400,6 +1572,18 @@ async def _convert_instagram_async(url: str) -> tuple[str | None, str]:
         # the chosen proxy); signal that with clean_url=None so _build_message
         # collapses to the 2-link layout.
         return fixed, (None if fixed == clean_original else clean_original)
+
+    if not candidates:
+        # Every breaker is open with cooldown still active (or already has an
+        # active half-open probe): fail closed without storming the roster.
+        _log_evt(
+            "ig_all_fail",
+            tried=[],
+            override=override,
+            url=clean_original,
+            last_error="circuit_open",
+        )
+        return None, clean_original
 
     last_error: str | None = None
     # A proxy that "passed" only via a redirect back to instagram.com is a
@@ -1458,7 +1642,7 @@ async def _convert_instagram_async(url: str) -> tuple[str | None, str]:
     _log_evt(
         "ig_all_fail",
         tried=candidates,
-        override=_ig_proxy_override,
+        override=override,
         url=clean_original,
         last_error=last_error,
     )
@@ -1523,12 +1707,19 @@ async def _convert_tiktok_async(url: str) -> tuple[str | None, str]:
         cleaned_url = _swap_host(prefix + "tiktok.com")
 
     candidates = [p for p in TIKTOK_PROXY_ORDER if not _TT_HEALTH.circuit_should_skip(p)]
-    if not candidates:
-        # Every breaker open — try them all in half-open state.
-        candidates = list(TIKTOK_PROXY_ORDER)
 
     if not TIKTOK_VERIFY_EMBED:
-        return _swap_host(prefix + candidates[0]), cleaned_url
+        proxy = candidates[0] if candidates else TIKTOK_PROXY_ORDER[0]
+        return _swap_host(prefix + proxy), cleaned_url
+
+    if not candidates:
+        _log_evt(
+            "tiktok_all_fail",
+            tried=[],
+            url=cleaned_url,
+            last_error="circuit_open",
+        )
+        return None, cleaned_url
 
     last_error: str | None = None
     redirect_fallback: tuple[str, str, str | None] | None = None
@@ -1666,7 +1857,7 @@ class _RetryState:
     token: str
     created_at: float
     chat_id: int
-    bot_message_id: int
+    bot_message_id: int | None
     owner_id: int
     platform: str
     username: str
@@ -1680,6 +1871,11 @@ class _RetryState:
 
 
 _retry_states: "collections.OrderedDict[str, _RetryState]" = collections.OrderedDict()
+_RETRY_UNAUTH_WINDOW_SECONDS = 10.0
+_RETRY_UNAUTH_MAX_ATTEMPTS = 3
+_retry_unauth_attempts: "collections.OrderedDict[tuple[int, int], list[float]]" = (
+    collections.OrderedDict()
+)
 
 
 def _retry_target_key(platform: str, target: str) -> str:
@@ -1718,7 +1914,7 @@ def _retry_proxy_targets(platform: str, fixed_url: str) -> tuple[str, ...]:
 
 
 def _new_retry_state(
-    *, chat_id: int, bot_message_id: int, owner_id: int, platform: str,
+    *, chat_id: int, bot_message_id: int | None, owner_id: int, platform: str,
     username: str, fixed_url: str, clean_url: str | None, original_url: str,
     user_text: str, token: str | None = None,
 ) -> _RetryState | None:
@@ -1841,6 +2037,12 @@ def _retry_url(state: _RetryState, target: str) -> str:
 def _is_message_not_modified(error: BadRequest) -> bool:
     """Telegram's no-op edit response can confirm an ambiguous earlier edit."""
     return "message is not modified" in str(error).lower()
+
+
+def _is_message_not_found(error: BadRequest) -> bool:
+    """Concurrent /delete calls can see Telegram's already-deleted response."""
+    low = str(error).lower()
+    return "message to delete not found" in low or "message not found" in low
 
 # ------------------------ PLATFORM IDENTIFICATION --------------------
 
@@ -2091,7 +2293,12 @@ async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             is_admin = chat_member.status in ("administrator", "creator")
 
         if is_original_poster or is_admin:
-            await context.bot.delete_message(chat_id=chat_id, message_id=bot_message_id)
+            try:
+                await context.bot.delete_message(chat_id=chat_id, message_id=bot_message_id)
+            except BadRequest as e:
+                if not _is_message_not_found(e):
+                    raise
+                logger.info("Bot repost was already deleted concurrently")
             # The repost is gone even if Telegram rejects deletion of the
             # command itself; invalidate its retry token immediately.
             _clear_retry_states_for_message(chat_id, bot_message_id)
@@ -2162,7 +2369,7 @@ async def setproxy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             if state == "open":
                 remaining = max(
                     0,
-                    _IG_CIRCUIT_OPEN_SECONDS - int(time.time() - c["opened_ts"]),
+                    _IG_CIRCUIT_OPEN_SECONDS - int(time.monotonic() - c["opened_ts"]),
                 )
                 state = f"open({remaining}s)"
             return f"{proxy:<16}{state:<12}{ok}/{fail}"
@@ -2219,6 +2426,17 @@ _SEND_INTERVAL_PRIVATE = 1.05
 _SEND_RETRY_LIMIT = 2
 _SEND_MAX_RETRY_AFTER = 30.0
 _last_repost_at: collections.OrderedDict = collections.OrderedDict()
+_chat_send_locks: "weakref.WeakValueDictionary[int, asyncio.Lock]" = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _get_chat_send_lock(chat_id: int) -> asyncio.Lock:
+    lock = _chat_send_locks.get(chat_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _chat_send_locks[chat_id] = lock
+    return lock
 
 
 def _fits_telegram_message(text: str) -> bool:
@@ -2228,7 +2446,8 @@ def _fits_telegram_message(text: str) -> bool:
 
 def _remember_poster(chat_id: int, message_id: int, user_id: int) -> None:
     key = (chat_id, message_id)
-    if key not in user_message_map and len(user_message_map) >= 5000:
+    if (not hasattr(user_message_map, "maxsize")
+            and key not in user_message_map and len(user_message_map) >= 5000):
         user_message_map.pop(next(iter(user_message_map)))
     user_message_map[key] = user_id
 
@@ -2237,37 +2456,39 @@ async def _send_repost(
     bot, chat, text: str, thread_id: int | None, preview_url: str | None = None,
     reply_markup: InlineKeyboardMarkup | None = None,
 ):
-    """Space reposts and retry explicit flood control, never ambiguous timeouts."""
-    interval = _SEND_INTERVAL_PRIVATE if chat.type == "private" else _SEND_INTERVAL_GROUP
-    elapsed = time.monotonic() - _last_repost_at.get(chat.id, -float("inf"))
-    if elapsed < interval:
-        await asyncio.sleep(interval - elapsed)
-    kwargs = {
-        "chat_id": chat.id, "text": text, "parse_mode": "MarkdownV2",
-        "link_preview_options": LinkPreviewOptions(
-            url=preview_url, is_disabled=False,
-        ),
-    }
-    if thread_id is not None:
-        kwargs["message_thread_id"] = thread_id
-    if reply_markup is not None:
-        kwargs["reply_markup"] = reply_markup
-    for attempt in range(_SEND_RETRY_LIMIT + 1):
-        try:
-            result = await bot.send_message(**kwargs)
-            _last_repost_at[chat.id] = time.monotonic()
-            _last_repost_at.move_to_end(chat.id)
-            if len(_last_repost_at) > 2000:
-                _last_repost_at.popitem(last=False)
-            return result
-        except RetryAfter as error:
-            delay = error.retry_after
-            seconds = delay.total_seconds() if hasattr(delay, "total_seconds") else float(delay)
-            if attempt == _SEND_RETRY_LIMIT or seconds > _SEND_MAX_RETRY_AFTER:
-                raise
-            logger.warning("Telegram flood control; retrying a repost")
-            await asyncio.sleep(max(0, seconds) + 0.1)
-    raise RuntimeError("Unreachable retry state")
+    """Space reposts per chat under a weak lock and retry explicit flood control."""
+    lock = _get_chat_send_lock(chat.id)
+    async with lock:
+        interval = _SEND_INTERVAL_PRIVATE if chat.type == "private" else _SEND_INTERVAL_GROUP
+        elapsed = time.monotonic() - _last_repost_at.get(chat.id, -float("inf"))
+        if elapsed < interval:
+            await asyncio.sleep(interval - elapsed)
+        kwargs = {
+            "chat_id": chat.id, "text": text, "parse_mode": "MarkdownV2",
+            "link_preview_options": LinkPreviewOptions(
+                url=preview_url, is_disabled=False,
+            ),
+        }
+        if thread_id is not None:
+            kwargs["message_thread_id"] = thread_id
+        if reply_markup is not None:
+            kwargs["reply_markup"] = reply_markup
+        for attempt in range(_SEND_RETRY_LIMIT + 1):
+            try:
+                result = await bot.send_message(**kwargs)
+                _last_repost_at[chat.id] = time.monotonic()
+                _last_repost_at.move_to_end(chat.id)
+                if len(_last_repost_at) > 2000:
+                    _last_repost_at.popitem(last=False)
+                return result
+            except RetryAfter as error:
+                delay = error.retry_after
+                seconds = delay.total_seconds() if hasattr(delay, "total_seconds") else float(delay)
+                if attempt == _SEND_RETRY_LIMIT or seconds > _SEND_MAX_RETRY_AFTER:
+                    raise
+                logger.warning("Telegram flood control; retrying a repost")
+                await asyncio.sleep(max(0, seconds) + 0.1)
+        raise RuntimeError("Unreachable retry state")
 
 
 async def _edit_repost(
@@ -2307,6 +2528,32 @@ async def _answer_callback(query, text: str) -> None:
         logger.debug("Callback answer was no longer available")
 
 
+def _is_retry_unauth_throttled(chat_id: int, user_id: int, now: float) -> bool:
+    key = (chat_id, user_id)
+    attempts = _retry_unauth_attempts.get(key)
+    if not attempts:
+        return False
+    recent = [ts for ts in attempts if now - ts < _RETRY_UNAUTH_WINDOW_SECONDS]
+    if recent:
+        _retry_unauth_attempts[key] = recent
+    else:
+        _retry_unauth_attempts.pop(key, None)
+    return len(recent) >= _RETRY_UNAUTH_MAX_ATTEMPTS
+
+
+def _record_retry_unauth_attempt(chat_id: int, user_id: int, now: float) -> None:
+    key = (chat_id, user_id)
+    recent = [
+        ts for ts in _retry_unauth_attempts.get(key, [])
+        if now - ts < _RETRY_UNAUTH_WINDOW_SECONDS
+    ]
+    recent.append(now)
+    _retry_unauth_attempts[key] = recent
+    _retry_unauth_attempts.move_to_end(key)
+    while len(_retry_unauth_attempts) > 2000:
+        _retry_unauth_attempts.popitem(last=False)
+
+
 async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Switch one repost to the next configured proxy in the same message."""
     query = update.callback_query
@@ -2329,31 +2576,59 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     message = query.message
     query_chat = getattr(getattr(message, "chat", None), "id", None)
     query_message_id = getattr(message, "message_id", None)
-    if (message is None or query_chat != state.chat_id
-            or query_message_id != state.bot_message_id):
+    if message is None or query_chat != state.chat_id or not isinstance(query_message_id, int):
         await _answer_callback(query, "This retry button is no longer valid.")
         return
+    if state.bot_message_id is not None and query_message_id != state.bot_message_id:
+        await _answer_callback(query, "This retry button is no longer valid.")
+        return
+    if state.bot_message_id is None:
+        msg_from_id = getattr(getattr(message, "from_user", None), "id", None)
+        bot_id = getattr(context.bot, "id", None)
+        if msg_from_id is not None and bot_id is not None and msg_from_id != bot_id:
+            await _answer_callback(query, "This retry button is no longer valid.")
+            return
 
     user = query.from_user
     if user is None:
         await _answer_callback(query, "This retry button is no longer valid.")
         return
+
+    # Fast pre-checks before any network call (get_chat_member).
+    if state.in_flight:
+        await _answer_callback(query, "A proxy retry is already in progress.")
+        return
+    pre_now = time.monotonic()
+    if pre_now - state.last_click_at < _RETRY_MIN_INTERVAL_SECONDS:
+        await _answer_callback(query, "Please wait before trying another proxy.")
+        return
+
     authorised = user.id == state.owner_id
     if not authorised:
+        if _is_retry_unauth_throttled(state.chat_id, user.id, pre_now):
+            await _answer_callback(query, "Only the original poster or a chat admin can do that.")
+            return
         try:
             member = await context.bot.get_chat_member(state.chat_id, user.id)
             authorised = member.status in ("administrator", "creator")
         except TelegramError:
             authorised = False
+        if not authorised:
+            _record_retry_unauth_attempt(state.chat_id, user.id, time.monotonic())
     if not authorised:
         await _answer_callback(query, "Only the original poster or a chat admin can do that.")
         return
+
+    # Re-check state identity, in_flight and throttle atomically after
+    # awaiting get_chat_member so concurrent admin clicks cannot both enter.
     if _get_retry_state(token) is not state:
         await _answer_callback(query, "This retry button has expired or the bot restarted.")
         return
-
-    # This flag is set before the first await so two rapid callbacks cannot
-    # select the same target or race the state update.
+    if state.bot_message_id is None:
+        state.bot_message_id = query_message_id
+    elif query_message_id != state.bot_message_id:
+        await _answer_callback(query, "This retry button is no longer valid.")
+        return
     if state.in_flight:
         await _answer_callback(query, "A proxy retry is already in progress.")
         return
@@ -2376,6 +2651,7 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await _answer_callback(query, "The repost is too long to edit safely.")
         return
 
+    # Reserve in_flight synchronously before any await.
     state.in_flight = True
     try:
         await _edit_repost(
@@ -2387,12 +2663,12 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             reply_markup=_retry_markup(replace(state, fixed_url=new_fixed_url)),
         )
     except RetryAfter:
-        state.last_click_at = now
+        state.last_click_at = time.monotonic()
         await _answer_callback(query, "Telegram is rate-limiting this retry; try again shortly.")
         return
     except BadRequest as error:
         if not _is_message_not_modified(error):
-            state.last_click_at = now
+            state.last_click_at = time.monotonic()
             await _answer_callback(query, "Telegram could not update this repost. Try again shortly.")
             return
         # A previous ambiguous request may already have been accepted by
@@ -2400,11 +2676,11 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         # confirmation of the same target, so advance once without retrying
         # the ambiguous request automatically.
     except TelegramError:
-        state.last_click_at = now
+        state.last_click_at = time.monotonic()
         await _answer_callback(query, "Telegram could not update this repost. Try again shortly.")
         return
     except Exception as error:  # noqa: BLE001 - transport mocks may raise other errors
-        state.last_click_at = now
+        state.last_click_at = time.monotonic()
         logger.warning("Proxy retry edit failed (%s)", type(error).__name__)
         await _answer_callback(query, "Telegram could not update this repost. Try again shortly.")
         return
@@ -2414,7 +2690,7 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     # Advance only after Telegram confirmed the edit.  A failed or ambiguous
     # request therefore leaves the same target available for an explicit retry.
     state.fixed_url = new_fixed_url
-    state.last_click_at = now
+    state.last_click_at = time.monotonic()
     if _retry_states.get(state.token) is state:
         _retry_states.move_to_end(state.token, last=True)
     await _answer_callback(query, "Reposted with another proxy.")
@@ -2493,6 +2769,22 @@ async def process_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             continue
 
         retry_token, retry_markup = _initial_retry_markup(platform, fixed_url)
+        retry_state = None
+        if retry_token is not None:
+            retry_state = _new_retry_state(
+                chat_id=chat.id,
+                bot_message_id=None,
+                owner_id=user.id,
+                platform=platform,
+                username=username,
+                fixed_url=fixed_url,
+                clean_url=clean_url,
+                original_url=candidate,
+                user_text=final_user_text,
+                token=retry_token,
+            )
+            if retry_state is not None:
+                _store_retry_state(retry_state)
         try:
             bot_message = await _send_repost(
                 context.bot, chat, final_message, incoming.message_thread_id,
@@ -2500,10 +2792,20 @@ async def process_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 reply_markup=retry_markup,
             )
         except Forbidden:
+            if retry_token is not None:
+                _retry_states.pop(retry_token, None)
             logger.warning("Bot may not send messages in this chat")
             return
+        except BadRequest as error:
+            if retry_token is not None:
+                _retry_states.pop(retry_token, None)
+            logger.warning("Repost failed (%s); keeping original", type(error).__name__)
+            preserve_original = True
+            continue
         except Exception as error:
-            # A timeout may mean Telegram accepted the message. Do not resend it.
+            # A timeout may mean Telegram accepted the message. Do not resend it;
+            # keep any pre-registered retry state so a click on a delivered
+            # message can still bind its message_id.
             logger.warning("Repost failed (%s); keeping original", type(error).__name__)
             preserve_original = True
             continue
@@ -2511,20 +2813,10 @@ async def process_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         sent_count += 1
         user_text_attached = user_text_attached or attaches_text
         _remember_poster(chat.id, bot_message.message_id, user.id)
-        retry_state = _new_retry_state(
-            chat_id=chat.id,
-            bot_message_id=bot_message.message_id,
-            owner_id=user.id,
-            platform=platform,
-            username=username,
-            fixed_url=fixed_url,
-            clean_url=clean_url,
-            original_url=candidate,
-            user_text=final_user_text,
-            token=retry_token,
-        )
         if retry_state is not None:
-            _store_retry_state(retry_state)
+            retry_state.bot_message_id = bot_message.message_id
+            if _retry_states.get(retry_state.token) is retry_state:
+                _retry_states.move_to_end(retry_state.token)
         try:
             await _save_delete_token(bot_message.message_id, chat.id, user.id)
             if not stats_tracked:
@@ -2579,12 +2871,167 @@ async def _post_shutdown(_application) -> None:
 
 
 def _wal_checkpoint_sync() -> None:
-    conn = _db_connect()
-    try:
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        conn.commit()
-    finally:
-        conn.close()
+    with _DB_LOCK:
+        conn = _db_connect()
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _close_unawaited_coroutine(coroutine) -> None:
+    close_fn = getattr(coroutine, "close", None)
+    if callable(close_fn):
+        close_fn()
+
+
+def _extract_update_chat_id(update: object) -> int | None:
+    eff = getattr(update, "effective_chat", None)
+    cid = getattr(eff, "id", None)
+    if isinstance(cid, int) and not isinstance(cid, bool):
+        return cid
+    msg = getattr(update, "message", None)
+    cid = getattr(getattr(msg, "chat", None), "id", None)
+    if isinstance(cid, int) and not isinstance(cid, bool):
+        return cid
+    cb = getattr(update, "callback_query", None)
+    cid = getattr(getattr(getattr(cb, "message", None), "chat", None), "id", None)
+    if isinstance(cid, int) and not isinstance(cid, bool):
+        return cid
+    return None
+
+
+class _PerChatFairUpdateProcessor(BaseUpdateProcessor):
+    """Per-chat FIFO scheduler placed BEFORE the inner 16-worker concurrency pool.
+
+    PTB's BaseUpdateProcessor.process_update is @final and acquires its base
+    semaphore before calling do_process_update. We configure the base class
+    with a larger outer queue capacity (default 256) and enforce the real
+    concurrency limit (16 active updates) inside do_process_update AFTER each
+    chat's FIFO turn is granted — so 16+ slow updates from chat A queue in
+    chat A's bounded deque and never starve chat B.
+
+    Also deduplicates repeated Telegram update_ids in memory (LRU/TTL) so
+    duplicate webhook redeliveries during a process lifetime do not double-repost.
+    Note: update_id deduplication is in-memory and resets on process restart.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_active_updates: int = 16,
+        max_queued_updates: int = 256,
+        max_per_chat_queue: int = 32,
+        dedup_maxsize: int = 10_000,
+        dedup_ttl_seconds: float = 3600.0,
+    ) -> None:
+        super().__init__(max_concurrent_updates=max_queued_updates)
+        self._max_active_updates = max_active_updates
+        self._max_per_chat_queue = max_per_chat_queue
+        self._dedup_maxsize = dedup_maxsize
+        self._dedup_ttl_seconds = dedup_ttl_seconds
+        self._active_semaphore: asyncio.Semaphore | None = None
+        self._chat_queues: dict[int, collections.deque[asyncio.Event]] = {}
+        self._seen_updates: collections.OrderedDict[int, float] = collections.OrderedDict()
+        self._shutting_down = False
+
+    def _get_active_semaphore(self) -> asyncio.Semaphore:
+        if self._active_semaphore is None:
+            self._active_semaphore = asyncio.Semaphore(self._max_active_updates)
+        return self._active_semaphore
+
+    def _is_duplicate_update(self, update: object) -> bool:
+        update_id = getattr(update, "update_id", None)
+        if not isinstance(update_id, int) or isinstance(update_id, bool):
+            return False
+        now = time.monotonic()
+        cutoff = now - self._dedup_ttl_seconds
+        while self._seen_updates:
+            oldest_key, oldest_ts = next(iter(self._seen_updates.items()))
+            if oldest_ts <= cutoff:
+                self._seen_updates.pop(oldest_key, None)
+            else:
+                break
+        if update_id in self._seen_updates:
+            return True
+        self._seen_updates[update_id] = now
+        self._seen_updates.move_to_end(update_id)
+        while len(self._seen_updates) > self._dedup_maxsize:
+            self._seen_updates.popitem(last=False)
+        return False
+
+    async def initialize(self) -> None:
+        self._shutting_down = False
+        self._active_semaphore = asyncio.Semaphore(self._max_active_updates)
+
+    async def shutdown(self) -> None:
+        self._shutting_down = True
+        for queue in list(self._chat_queues.values()):
+            for turn in list(queue):
+                turn.set()
+        self._chat_queues.clear()
+
+    async def do_process_update(self, update: object, coroutine) -> None:
+        if self._shutting_down:
+            _close_unawaited_coroutine(coroutine)
+            return
+        if self._is_duplicate_update(update):
+            _close_unawaited_coroutine(coroutine)
+            return
+
+        chat_id = _extract_update_chat_id(update)
+        if chat_id is None:
+            if self._shutting_down:
+                _close_unawaited_coroutine(coroutine)
+                return
+            async with self._get_active_semaphore():
+                if self._shutting_down:
+                    _close_unawaited_coroutine(coroutine)
+                    return
+                await coroutine
+            return
+
+        queue = self._chat_queues.get(chat_id)
+        if queue is None:
+            queue = collections.deque()
+            self._chat_queues[chat_id] = queue
+        if len(queue) >= self._max_per_chat_queue:
+            logger.warning("Per-chat update queue full; dropping update")
+            _close_unawaited_coroutine(coroutine)
+            return
+
+        turn = asyncio.Event()
+        queue.append(turn)
+        if len(queue) == 1:
+            turn.set()
+
+        started = False
+        try:
+            await turn.wait()
+            if self._shutting_down:
+                return
+            async with self._get_active_semaphore():
+                if self._shutting_down:
+                    return
+                started = True
+                await coroutine
+        finally:
+            if not started:
+                _close_unawaited_coroutine(coroutine)
+            q = self._chat_queues.get(chat_id)
+            if q is not None:
+                if q and q[0] is turn:
+                    q.popleft()
+                    if q:
+                        q[0].set()
+                    else:
+                        self._chat_queues.pop(chat_id, None)
+                else:
+                    with contextlib.suppress(ValueError):
+                        q.remove(turn)
+                    if not q:
+                        self._chat_queues.pop(chat_id, None)
 
 
 _TELEGRAM_WEBHOOK_PORTS = frozenset({None, 80, 88, 443, 8443})
@@ -2748,6 +3195,9 @@ def main() -> None:
     application = (
         Application.builder()
         .token(config.token)
+        .concurrent_updates(_PerChatFairUpdateProcessor())
+        .connection_pool_size(32)
+        .get_updates_connection_pool_size(4)
         .post_shutdown(_post_shutdown)
         .build()
     )

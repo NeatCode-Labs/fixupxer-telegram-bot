@@ -42,7 +42,9 @@ def isolate_bot(monkeypatch, tmp_path):
     monkeypatch.setattr(bot, "_SEND_INTERVAL_PRIVATE", 0)
     bot.user_message_map.clear()
     bot._retry_states.clear()
+    bot._retry_unauth_attempts.clear()
     bot._last_repost_at.clear()
+    bot._chat_send_locks.clear()
     bot._CLEAN_CACHE.clear()
     bot.cleaner_engine.DEFAULT_REGISTRY.configure_proxy_domains(
         instagram=bot.IG_PROXY_ORDER, tiktok=bot.TIKTOK_PROXY_ORDER,

@@ -77,7 +77,7 @@ At the time of 0.3.2, unknown and functional parameters, such as `img_index` and
 - **No reply on already‑clean URLs.** Pasting a tracking‑free URL on a non‑converted platform (e.g. `https://example.com/page`) silently does nothing — the bot only intervenes when it has something to add.
 - **At most three links requiring processing are attempted per message.** Identical URL strings are deduplicated. If the cap is reached, the original stays in the chat, including additional links.
 - **Incomplete delivery keeps the original.** Proxy failures, conversion/send errors, failed metadata writes and oversized replies all prevent automatic deletion. A very long message can receive a compact link-only reply while its complete text remains in the original.
-- **Telegram limits still apply.** Reposts are spaced per chat. Explicit `RetryAfter` responses receive at most two retries, each with a requested wait of at most 30 seconds. Ambiguous network failures are not automatically retried because Telegram may already have accepted the message.
+- **Telegram limits still apply.** Reposts are spaced per chat. Explicit `RetryAfter` responses receive at most two retries, each with a requested wait of at most 30 seconds. Ambiguous network failures are not automatically retried because Telegram may already have accepted the message. Updates are processed concurrently across chats (up to 16 active chats at once) while keeping strict FIFO order within each chat; in-memory `update_id` deduplication prevents duplicate webhook deliveries during a process lifetime and resets on restart.
 - **URL extraction uses visible text.** Links hidden behind a formatted text label are not extracted from Telegram message entities.
 
 ## 📱 How It Works
