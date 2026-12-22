@@ -329,7 +329,7 @@ The bot's operational log messages omit raw URLs, message text, usernames and ex
 | `FIXUPXER_IG_PROBE_INTERVAL_SECONDS` | `120` | Background probe interval; set to `0` to disable. |
 | `FIXUPXER_IG_BG_PROBE_PATH` | `/p/DXKIQo0CPjX/` | URL path used by the background probe. Must be a real public post that every configured proxy can serve; swap if the default post is deleted. |
 | `FIXUPXER_IG_VERIFY_EMBED` | `1` | Set to `0` to skip the embed health-check (also auto-disabled if `httpx`/`cachetools` are missing). |
-| `FIXUPXER_IG_CACHE_BUST` | `0` | Append a `_t=` query param to Instagram URLs to bypass Telegram's link preview cache. |
+| `FIXUPXER_IG_CACHE_BUST` | `0` | Append a single `fixupxer_v=` query param (before any `#fragment`) to rewritten Instagram proxy URLs to bypass Telegram's link preview cache. |
 
 ### Custom Proxy Rosters
 

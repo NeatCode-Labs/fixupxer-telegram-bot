@@ -18,6 +18,7 @@ import urllib.parse
 import weakref
 from dataclasses import dataclass, replace
 from html import escape as html_escape
+from html import unescape as html_unescape
 
 from telegram import (
     InlineKeyboardButton,
@@ -934,11 +935,11 @@ def _has_og_media(text: str) -> str | None:
 
 
 def _og_video_url(text: str) -> str | None:
-    """Return the og:video / twitter:player:stream URL if the page declares one."""
+    """Return the single-pass HTML-unescaped og:video / twitter:player:stream URL if declared."""
     for m in _OG_VIDEO_PROP_FIRST.finditer(text):
-        return m.group(1)
+        return html_unescape(m.group(1))
     for m in _OG_VIDEO_CONTENT_FIRST.finditer(text):
-        return m.group(1)
+        return html_unescape(m.group(1))
     return None
 
 
@@ -963,11 +964,7 @@ async def _media_is_video(client, media_url: str) -> bool:
 
 @contextlib.asynccontextmanager
 async def _probe_stream(client, url: str, *, headers: dict):
-    """Follow at most three redirects, enforcing SSRF checks on every hop.
-
-    Yields ``(response, redirected)`` when called via ``_probe_stream_with_meta``;
-    ``_probe_stream`` itself yields ``response`` for backwards compatibility.
-    """
+    """Follow at most three redirects, enforcing SSRF checks on every hop, and yield ``response``."""
     async with _probe_stream_with_meta(client, url, headers=headers) as (response, _redirected):
         yield response
 
@@ -1341,6 +1338,10 @@ class _ProxyHealthChecker:
             if cached is not None:
                 return cached["passed"], cached.get("og_url"), cached.get("final_url")
 
+        # Keep in-flight thundering-herd dedup even when bypass_cache=True (e.g.
+        # _background_probe) so a background refresh joins an active probe
+        # instead of firing duplicate network traffic to the same proxy+path.
+        if not needs_recovery_probe:
             inflight = self._inflight.get(cache_key)
             if inflight is not None:
                 await inflight.wait()
@@ -1440,7 +1441,9 @@ class _ProxyHealthChecker:
                         passed = False
                         og_url = None
                         _log_evt(f"{self._name}_probe_rejected_dest", proxy=proxy)
-                    if passed and _bare_host(response.url.host) == _bare_host(host):
+                    if passed and _is_allowed_proxy_host(
+                        self._name, proxy, _url_hostname(final_url),
+                    ):
                         video_url = _og_video_url(page)
                         if video_url is not None:
                             resolved = urllib.parse.urljoin(final_url, video_url)
@@ -1461,13 +1464,25 @@ async def _ig_probe(proxy: str, path: str) -> tuple[bool, str | None, str | None
     return await _IG_HEALTH.probe(proxy, path)
 
 
+async def _ig_probe_fresh(proxy: str, path: str) -> tuple[bool, str | None, str | None]:
+    return await _IG_HEALTH.probe(proxy, path, bypass_cache=True)
+
+
 async def _tt_probe(
     proxy: str, path: str, host: str | None = None,
 ) -> tuple[bool, str | None, str | None]:
     return await _TT_HEALTH.probe(proxy, path, host=host)
 
 
-def _instagram_url_with_proxy(clean_url: str, proxy: str) -> str:
+async def _tt_probe_fresh(
+    proxy: str, path: str, host: str | None = None,
+) -> tuple[bool, str | None, str | None]:
+    return await _TT_HEALTH.probe(proxy, path, host=host, bypass_cache=True)
+
+
+def _instagram_url_with_proxy(
+    clean_url: str, proxy: str, *, apply_cache_bust: bool = True,
+) -> str:
     """Rewrite an IG URL's netloc to the chosen proxy via urlunparse.
 
     Uses urlunparse (not str.replace) so that the rewrite is robust against
@@ -1477,25 +1492,26 @@ def _instagram_url_with_proxy(clean_url: str, proxy: str) -> str:
     """
     parsed = urllib.parse.urlparse(clean_url)
     netloc = proxy[4:] if proxy.startswith("www.") else proxy
-    new_url = urllib.parse.urlunparse((
+    query = parsed.query
+    if apply_cache_bust and IG_CACHE_BUST:
+        # Hour-bucketed value: changes once per hour without breaking proxy parsing.
+        # Replace any existing fixupxer_v param so at most one parameter exists
+        # and it always resides in the query string before any #fragment.
+        bust = int(time.time()) // 3600
+        kept_pairs = [
+            pair for pair in query.split("&")
+            if pair and pair.split("=", 1)[0].lower() != "fixupxer_v"
+        ]
+        kept_pairs.append(f"fixupxer_v={bust}")
+        query = "&".join(kept_pairs)
+    return urllib.parse.urlunparse((
         parsed.scheme or "https",
         netloc,
         parsed.path,
         parsed.params,
-        parsed.query,
+        query,
         parsed.fragment,
     ))
-    if IG_CACHE_BUST:
-        # Hour-bucketed value: changes once per hour without breaking proxy parsing.
-        bust = int(time.time()) // 3600
-        sep = "&" if parsed.query else "?"
-        # Insert before fragment if present.
-        if parsed.fragment:
-            base, frag = new_url.rsplit("#", 1)
-            new_url = f"{base}{sep}fixupxer_v={bust}#{frag}"
-        else:
-            new_url = f"{new_url}{sep}fixupxer_v={bust}"
-    return new_url
 
 
 # ------------------------ URL HELPERS ----------------------------
@@ -1599,6 +1615,13 @@ async def _convert_instagram_async(url: str) -> tuple[str | None, str]:
         None,
     )
     if matched_proxy is not None:
+        # Never trigger a repost on an already-clean canonical proxy URL solely
+        # because IG_CACHE_BUST is enabled.
+        canonical_no_bust = _instagram_url_with_proxy(
+            clean_original, matched_proxy, apply_cache_bust=False,
+        )
+        if canonical_no_bust == url:
+            return canonical_no_bust, None
         canonical = _instagram_url_with_proxy(clean_original, matched_proxy)
         return canonical, None
 
@@ -2269,8 +2292,11 @@ def _stats_query_sync() -> dict:
 
 
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Show bot usage statistics to authorized users."""
+    """Show bot usage statistics to authorized admins in private DMs only."""
     if update.message is None or update.message.from_user is None:
+        return
+    chat = update.effective_chat or update.message.chat
+    if chat is None or getattr(chat, "type", None) != "private":
         return
     user_id = update.message.from_user.id
     if user_id not in BOT_ADMINS:
@@ -2367,7 +2393,7 @@ async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _remove_delete_token(chat_id, bot_message_id)
             logger.info("Bot repost deleted by an authorized user")
         else:
-            await update.message.reply_text(
+            warn_msg = await update.message.reply_text(
                 "You can only delete messages that were originally posted by you.",
                 reply_to_message_id=update.message.message_id,
             )
@@ -2377,6 +2403,13 @@ async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     when=5,
                     data=(chat_id, update.message.message_id),
                 )
+                warn_id = getattr(warn_msg, "message_id", None)
+                if isinstance(warn_id, int):
+                    context.job_queue.run_once(
+                        _delayed_delete,
+                        when=5,
+                        data=(chat_id, warn_id),
+                    )
     except BadRequest as e:
         logger.error("BadRequest in /delete (%s)", type(e).__name__)
         await update.message.reply_text(
@@ -2460,17 +2493,17 @@ async def setproxy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
 
 async def _background_probe(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Periodic per-proxy probe used to close circuit breakers proactively."""
+    """Periodic per-proxy probe used to keep health fresh and close circuit breakers proactively."""
     if IG_VERIFY_EMBED:
         for proxy in IG_PROXY_ORDER:
             try:
-                await _ig_probe(proxy, _IG_BG_PROBE_PATH)
+                await _ig_probe_fresh(proxy, _IG_BG_PROBE_PATH)
             except Exception as e:  # noqa: BLE001
                 logger.warning("Background probe of %s failed (%s)", proxy, type(e).__name__)
     if TIKTOK_VERIFY_EMBED:
         for proxy in TIKTOK_PROXY_ORDER:
             try:
-                await _tt_probe(proxy, _TT_BG_PROBE_PATH)
+                await _tt_probe_fresh(proxy, _TT_BG_PROBE_PATH)
             except Exception as e:  # noqa: BLE001
                 logger.warning("Background probe of %s failed (%s)", proxy, type(e).__name__)
 

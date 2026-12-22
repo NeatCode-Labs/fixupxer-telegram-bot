@@ -488,8 +488,9 @@ def test_new_stats_omit_urls_while_preserving_old_rows_and_aggregate_counts(monk
     assert data["active_chats"] == [("Test group", 2)]
     assert data["active_users"] == [("original_poster", 2)]
     monkeypatch.setattr(bot, "BOT_ADMINS", [10])
-    _run(bot.stats_command(update, context))
-    stats = update.message.reply_text.await_args.args[0]
+    dm_update, dm_context = _incoming("/stats", chat_type="private", chat_id=10, user_id=10)
+    _run(bot.stats_command(dm_update, dm_context))
+    stats = dm_update.message.reply_text.await_args.args[0]
     assert "*Total Conversions:* 2" in stats
     assert old_url not in stats
 
