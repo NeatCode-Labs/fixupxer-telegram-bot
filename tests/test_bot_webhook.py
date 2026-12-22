@@ -74,7 +74,9 @@ def test_webhook_accepts_max_length_secret():
     "https://bot.example.com/telegram#frag",
     "https://bot.example.com/telegram\n",
     "https://bot.example.com\\telegram",
+    "https://[bad",
     "https://bot.example.com/123456:ABCdef_TokenValue",
+    "https://bot.example.com/123456%3AABCdef_TokenValue",
 ])
 def test_webhook_rejects_invalid_public_urls(url):
     with pytest.raises(SystemExit):
@@ -153,9 +155,54 @@ def test_webhook_rejects_invalid_local_port(port):
         bot._resolve_runtime_config(_base_webhook_env(FIXUPXER_WEBHOOK_PORT=port))
 
 
-def test_webhook_rejects_invalid_listen_address():
+@pytest.mark.parametrize("listen", [
+    "127.0.0.1\n",
+    "127.0.0.1:8443",
+    "0.0.0.0:8443",
+    "http://127.0.0.1",
+    "[::1]",
+    "bad host",
+    "bad:host",
+    "not_a_host",
+])
+def test_webhook_rejects_invalid_listen_address(listen):
     with pytest.raises(SystemExit):
-        bot._resolve_runtime_config(_base_webhook_env(FIXUPXER_WEBHOOK_LISTEN="127.0.0.1\n"))
+        bot._resolve_runtime_config(_base_webhook_env(FIXUPXER_WEBHOOK_LISTEN=listen))
+
+
+@pytest.mark.parametrize("listen", ["127.0.0.1", "0.0.0.0", "::1", "::", "localhost", "bot.internal"])
+def test_webhook_accepts_valid_listen_addresses(listen):
+    cfg = bot._resolve_runtime_config(_base_webhook_env(FIXUPXER_WEBHOOK_LISTEN=listen))
+    assert cfg.webhook_listen == listen
+
+
+@pytest.mark.parametrize("bad_public_url", [
+    "https://bot.example.com//hook//",
+    "https://bot.example.com/a/../b",
+    "https://bot.example.com/hook.*",
+    "https://bot.example.com/123456%3AABCdef_TokenValue",
+])
+def test_webhook_rejects_invalid_public_path_even_with_explicit_local_path(monkeypatch, bad_public_url):
+    init_called = []
+    monkeypatch.setattr(bot, "init_db", lambda: init_called.append(True))
+    for k, v in _base_webhook_env(
+        FIXUPXER_WEBHOOK_URL=bad_public_url,
+        FIXUPXER_WEBHOOK_PATH="/internal/hook",
+    ).items():
+        monkeypatch.setenv(k, v)
+    with pytest.raises(SystemExit):
+        bot.main()
+    assert init_called == []
+
+
+def test_main_rejects_invalid_listen_address_before_init_db(monkeypatch):
+    init_called = []
+    monkeypatch.setattr(bot, "init_db", lambda: init_called.append(True))
+    for k, v in _base_webhook_env(FIXUPXER_WEBHOOK_LISTEN="127.0.0.1:8443").items():
+        monkeypatch.setenv(k, v)
+    with pytest.raises(SystemExit):
+        bot.main()
+    assert init_called == []
 
 
 def _install_fake_application(monkeypatch, *, with_job_queue: bool = True):

@@ -3075,6 +3075,29 @@ def _validate_webhook_path(raw_path: str, token: str) -> str:
     return normalized
 
 
+_WEBHOOK_LISTEN_HOST_RE = re.compile(
+    r"(?:localhost|(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)\Z"
+)
+
+
+def _validate_webhook_listen(raw_listen: str) -> str:
+    """Validate FIXUPXER_WEBHOOK_LISTEN as an IPv4/IPv6 address or bare hostname (no port)."""
+    if _has_forbidden_config_chars(raw_listen):
+        raise SystemExit("Invalid FIXUPXER_WEBHOOK_LISTEN bind address.")
+    try:
+        ipaddress.ip_address(raw_listen)
+        return raw_listen
+    except ValueError:
+        pass
+    if len(raw_listen) <= 253 and _WEBHOOK_LISTEN_HOST_RE.fullmatch(raw_listen):
+        return raw_listen
+    raise SystemExit(
+        "Invalid FIXUPXER_WEBHOOK_LISTEN bind address: expected an IP address "
+        "(e.g. 127.0.0.1, 0.0.0.0, ::1) or bare hostname without a port."
+    )
+
+
 def _resolve_runtime_config(env: dict[str, str] | os._Environ[str] | None = None) -> _RuntimeConfig:
     """Validate mode and webhook settings before database or app startup."""
     source = os.environ if env is None else env
@@ -3104,7 +3127,10 @@ def _resolve_runtime_config(env: dict[str, str] | os._Environ[str] | None = None
         raise SystemExit(
             "FIXUPXER_WEBHOOK_URL contains forbidden whitespace, backslash or control characters."
         )
-    parsed = urllib.parse.urlsplit(webhook_url)
+    try:
+        parsed = urllib.parse.urlsplit(webhook_url)
+    except ValueError as exc:
+        raise SystemExit("FIXUPXER_WEBHOOK_URL is malformed.") from exc
     if parsed.scheme.lower() != "https":
         raise SystemExit("FIXUPXER_WEBHOOK_URL must use the https:// scheme.")
     if not parsed.hostname:
@@ -3122,11 +3148,13 @@ def _resolve_runtime_config(env: dict[str, str] | os._Environ[str] | None = None
         )
     if parsed.query or parsed.fragment:
         raise SystemExit("FIXUPXER_WEBHOOK_URL must not contain a query string or fragment.")
-    if token in parsed.path:
+    decoded_public_path = urllib.parse.unquote(parsed.path)
+    if token in parsed.path or token in decoded_public_path:
         raise SystemExit(
             "FIXUPXER_WEBHOOK_URL must not contain TELEGRAM_BOT_TOKEN in its path. "
             "Use a dedicated path and rotate the bot token via @BotFather if it was exposed."
         )
+    derived_path = _validate_webhook_path(parsed.path, token)
 
     secret = source.get("FIXUPXER_WEBHOOK_SECRET", "")
     if not secret:
@@ -3146,9 +3174,7 @@ def _resolve_runtime_config(env: dict[str, str] | os._Environ[str] | None = None
     if raw_listen is None or raw_listen == "":
         listen = "127.0.0.1"
     else:
-        if _has_forbidden_config_chars(raw_listen):
-            raise SystemExit("Invalid FIXUPXER_WEBHOOK_LISTEN bind address.")
-        listen = raw_listen
+        listen = _validate_webhook_listen(raw_listen)
 
     raw_port = source.get("FIXUPXER_WEBHOOK_PORT")
     if raw_port is None or raw_port == "":
@@ -3171,7 +3197,7 @@ def _resolve_runtime_config(env: dict[str, str] | os._Environ[str] | None = None
     if explicit_path is not None and explicit_path != "":
         url_path = _validate_webhook_path(explicit_path, token)
     else:
-        url_path = _validate_webhook_path(parsed.path, token)
+        url_path = derived_path
 
     return _RuntimeConfig(
         token=token,

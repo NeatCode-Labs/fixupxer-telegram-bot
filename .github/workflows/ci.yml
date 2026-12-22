@@ -40,3 +40,16 @@ jobs:
           pip install -r requirements-webhook.txt
           python -c "import tornado; import telegram.ext"
           pytest -q tests/test_bot_webhook.py
+
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build polling Docker image (INSTALL_WEBHOOK=0)
+        run: docker build --build-arg INSTALL_WEBHOOK=0 -t fixupxer-tg-bot:ci-polling .
+
+      - name: Build webhook Docker image (INSTALL_WEBHOOK=1) and verify Tornado
+        run: |
+          docker build --build-arg INSTALL_WEBHOOK=1 -t fixupxer-tg-bot:ci-webhook .
+          docker run --rm --entrypoint python fixupxer-tg-bot:ci-webhook -c "import tornado, telegram.ext, httpx, httpcore"
