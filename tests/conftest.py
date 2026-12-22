@@ -49,6 +49,7 @@ def isolate_bot(monkeypatch, tmp_path):
     )
     for health in (bot._IG_HEALTH, bot._TT_HEALTH):
         health._url_health.clear()
+        health._neg_expires.clear()
         health._circuit.clear()
         health._events.clear()
         health._inflight.clear()

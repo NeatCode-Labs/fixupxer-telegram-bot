@@ -116,6 +116,25 @@ _PROXY_ORIGIN_DOMAINS = (
 )
 _TIKTOK_PROXY_DOMAINS = ("tnktok.com", "tfxktok.com", "tiktokez.com", "kktiktok.com")
 _TIKTOK_LEGACY_PROXIES = ("vxtiktok.com", "tiktxk.com")
+_ALLOWED_TIKTOK_PREFIXES = frozenset({"", "www.", "m.", "vm.", "vt."})
+_IG_ORIGIN_HOSTS = frozenset({"instagram.com", "www.instagram.com", "m.instagram.com"})
+_TIKTOK_ORIGIN_HOSTS = frozenset({
+    "tiktok.com", "www.tiktok.com", "m.tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
+})
+_IG_BLOCKED_DEST_PREFIXES = ("/accounts", "/login", "/challenge", "/oauth", "/error")
+_TT_BLOCKED_DEST_PREFIXES = ("/login", "/signup", "/404", "/notfound", "/verify")
+_IG_RESERVED_USERNAMES = frozenset({
+    ".", "..", "share", "accounts", "oauth", "explore", "direct", "stories",
+})
+_IG_POST_PATH_RE = re.compile(
+    r"^/(?:(?P<username>[A-Za-z0-9._]+)/)?(?:p|reel|reels|tv)/(?P<shortcode>[A-Za-z0-9_-]+)/?$"
+)
+_IG_STORY_PATH_RE = re.compile(
+    r"^/stories/(?P<username>[A-Za-z0-9._]+)/(?P<story_id>[1-9][0-9]*)/?$"
+)
+_TT_MEDIA_PATH_RE = re.compile(r"^/@[^/]+/(?:video|photo)/(?P<media_id>[0-9]+)/?$")
+_TT_SHORT_T_PATH_RE = re.compile(r"^/t/(?P<short_id>[A-Za-z0-9_-]+)/?$")
+_NEGATIVE_CACHE_TTL_SECONDS: float = 60.0
 
 
 def _parse_proxy_order(
@@ -864,6 +883,104 @@ async def _probe_stream(client, url: str, *, headers: dict):
             return
 
 
+def _bare_host(host: str) -> str:
+    h = host.lower().rstrip(".")
+    return h[4:] if h.startswith("www.") else h
+
+
+def _url_hostname(url: str) -> str:
+    try:
+        return (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
+def _path_has_blocked_prefix(path: str, prefixes: tuple[str, ...]) -> bool:
+    low = (path or "/").lower()
+    return any(low == p or low.startswith(p + "/") for p in prefixes)
+
+
+def _extract_platform_resource_id(platform_name: str, path: str) -> tuple[str, str] | None:
+    """Return canonical resource identity for known permalinks, or None for opaque/other paths."""
+    clean_path = path or "/"
+    if platform_name == "ig":
+        story_m = _IG_STORY_PATH_RE.fullmatch(clean_path)
+        if story_m is not None:
+            user = story_m.group("username").lower()
+            if user not in _IG_RESERVED_USERNAMES and user != "highlights":
+                return ("story", story_m.group("story_id"))
+            return None
+        post_m = _IG_POST_PATH_RE.fullmatch(clean_path)
+        if post_m is not None:
+            user = post_m.group("username")
+            if user is not None and user.lower() in _IG_RESERVED_USERNAMES:
+                # e.g. /share/reel/<token> or /share/p/<token> — opaque share token, not a username.
+                return None
+            return ("post", post_m.group("shortcode"))
+        return None
+    if platform_name == "tiktok":
+        media_m = _TT_MEDIA_PATH_RE.fullmatch(clean_path)
+        if media_m is not None:
+            return ("media", media_m.group("media_id"))
+        return None
+    return None
+
+
+def _is_valid_html_destination(
+    platform_name: str, proxy: str, request_host: str, input_path: str, final_url: str,
+) -> bool:
+    """Verify final HTML destination host, path, and resource identity (proxy and origin)."""
+    try:
+        parsed = urllib.parse.urlsplit(final_url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    final_host = (parsed.hostname or "").lower().rstrip(".")
+    if not final_host:
+        return False
+    proxy_bare = _bare_host(proxy)
+    final_bare = _bare_host(final_host)
+    served_by_proxy = final_bare == proxy_bare or final_bare.endswith("." + proxy_bare)
+    if platform_name == "ig":
+        allowed_origin = final_host in _IG_ORIGIN_HOSTS
+        blocked_prefixes = _IG_BLOCKED_DEST_PREFIXES
+    elif platform_name == "tiktok":
+        allowed_origin = final_host in _TIKTOK_ORIGIN_HOSTS
+        blocked_prefixes = _TT_BLOCKED_DEST_PREFIXES
+    else:
+        return served_by_proxy
+
+    if not (served_by_proxy or allowed_origin):
+        return False
+
+    final_path = parsed.path or "/"
+    if _path_has_blocked_prefix(final_path, blocked_prefixes):
+        return False
+    if final_path == "/" and (input_path or "/").strip("/"):
+        return False
+
+    req_id = _extract_platform_resource_id(platform_name, input_path)
+    fin_id = _extract_platform_resource_id(platform_name, final_path)
+    if req_id is not None:
+        if not served_by_proxy and fin_id != req_id:
+            return False
+        if served_by_proxy and fin_id is not None and fin_id != req_id:
+            return False
+
+    if platform_name == "tiktok" and req_id is None:
+        # Short TikTok links (vm./vt. or /t/...) that resolve onto a non-short
+        # TikTok origin/proxy host must land on a canonical media/short path.
+        req_low = request_host.lower().rstrip(".")
+        if (req_low.startswith(("vm.", "vt.")) or _TT_SHORT_T_PATH_RE.fullmatch(input_path or "")) and (
+            final_path != (input_path or "/")
+            and fin_id is None
+            and _TT_SHORT_T_PATH_RE.fullmatch(final_path) is None
+        ):
+            return False
+    return True
+
+
 class _ProxyHealthChecker:
     """Embed-health state for one platform's proxy roster.
 
@@ -878,6 +995,9 @@ class _ProxyHealthChecker:
             self._url_health = _cachetools.TTLCache(maxsize=2000, ttl=ttl_seconds)
         else:
             self._url_health = {}  # fallback: only used when verify disabled
+        # Separate negative-entry expiry tracker so failed/rejected probes expire
+        # after _NEGATIVE_CACHE_TTL_SECONDS without polluting cached dict shape.
+        self._neg_expires: dict[tuple[str, str], float] = {}
         # Per-proxy circuit state: {proxy: {state, opened_ts, fails: list[ts]}}
         self._circuit: dict[str, dict] = {}
         # Per-(host, path) inflight probe Events for thundering-herd dedup.
@@ -954,7 +1074,17 @@ class _ProxyHealthChecker:
     def _cache_get(self, cache_key: tuple[str, str]) -> dict | None:
         if _cachetools is None:
             return None
-        return self._url_health.get(cache_key)
+        entry = self._url_health.get(cache_key)
+        if entry is None:
+            self._neg_expires.pop(cache_key, None)
+            return None
+        if not entry.get("passed"):
+            expires_at = self._neg_expires.get(cache_key)
+            if expires_at is not None and time.monotonic() >= expires_at:
+                self._url_health.pop(cache_key, None)
+                self._neg_expires.pop(cache_key, None)
+                return None
+        return entry
 
     def _cache_set(
         self,
@@ -970,6 +1100,10 @@ class _ProxyHealthChecker:
             "og_url": og_url,
             "final_url": final_url,
         }
+        if passed:
+            self._neg_expires.pop(cache_key, None)
+        else:
+            self._neg_expires[cache_key] = time.monotonic() + _NEGATIVE_CACHE_TTL_SECONDS
 
     # ---- probe ----
 
@@ -1065,7 +1199,13 @@ class _ProxyHealthChecker:
                     page = body.decode("utf-8", errors="replace")
                     og_url = _has_og_media(page)
                     passed = og_url is not None
-                    if passed and response.url.host == host:
+                    if passed and not _is_valid_html_destination(
+                        self._name, proxy, host, path, final_url,
+                    ):
+                        passed = False
+                        og_url = None
+                        _log_evt(f"{self._name}_probe_rejected_dest", proxy=proxy)
+                    if passed and _bare_host(response.url.host) == _bare_host(host):
                         video_url = _og_video_url(page)
                         if video_url is not None:
                             resolved = urllib.parse.urljoin(final_url, video_url)
@@ -1265,8 +1405,9 @@ async def _convert_instagram_async(url: str) -> tuple[str | None, str]:
     # A proxy that "passed" only via a redirect back to instagram.com is a
     # weak result: Telegram does not render embeds for plain instagram.com
     # links, so prefer any proxy that serves the embed itself and keep the
-    # redirect target only as a last-resort fallback.
-    redirect_fallback: tuple[str, str, str | None] | None = None  # (fixed, proxy, og)
+    # cleaned original URL only as a last-resort fallback (never publish raw
+    # third-party redirect final_url).
+    redirect_fallback: tuple[str, str, str | None] | None = None  # (clean_original, proxy, og)
     for proxy in candidates:
         try:
             passed, og_url, final_url = await _ig_probe(proxy, path)
@@ -1276,12 +1417,11 @@ async def _convert_instagram_async(url: str) -> tuple[str | None, str]:
             # 302'd back to instagram.com (common for /reel/ paths).
             served_by_proxy = True
             if final_url:
-                final_host = urllib.parse.urlparse(final_url).netloc.lower()
-                final_bare = (
-                    final_host[4:] if final_host.startswith("www.") else final_host
-                )
+                final_host = _url_hostname(final_url)
+                final_bare = _bare_host(final_host)
+                proxy_bare = _bare_host(proxy)
                 served_by_proxy = (
-                    final_bare == proxy or final_bare.endswith("." + proxy)
+                    final_bare == proxy_bare or final_bare.endswith("." + proxy_bare)
                 )
             if served_by_proxy:
                 fixed = _instagram_url_with_proxy(clean_original, proxy)
@@ -1294,11 +1434,9 @@ async def _convert_instagram_async(url: str) -> tuple[str | None, str]:
                     served_by_proxy=True,
                 )
                 return fixed, clean_original
-            if redirect_fallback is None:
-                fallback_url = final_url or _instagram_url_with_proxy(
-                    clean_original, proxy,
-                )
-                redirect_fallback = (fallback_url, proxy, og_url)
+            if (final_url and _is_valid_html_destination("ig", proxy, proxy, path, final_url)
+                    and redirect_fallback is None):
+                redirect_fallback = (clean_original, proxy, og_url)
         except Exception as e:  # noqa: BLE001
             last_error = type(e).__name__
             logger.warning("IG proxy %s probe failed (%s)", proxy, last_error)
@@ -1313,7 +1451,9 @@ async def _convert_instagram_async(url: str) -> tuple[str | None, str]:
             fixed=fixed,
             served_by_proxy=False,
         )
-        return fixed, clean_original
+        # Returning clean_url=None skips already-clean inputs (no self-replace
+        # repost) and yields the clean 2-link layout when tracking was stripped.
+        return fixed, None
 
     _log_evt(
         "ig_all_fail",
@@ -1361,7 +1501,11 @@ async def _convert_tiktok_async(url: str) -> tuple[str | None, str]:
     if source is None:
         return cleaned_url, cleaned_url  # defensive fallback
 
-    prefix = domain[: -len(source)]  # "" or "vm." / "vt." / "www." / …
+    prefix = domain[: -len(source)]  # "" or "vm." / "vt." / "www." / "m."
+    if prefix not in _ALLOWED_TIKTOK_PREFIXES:
+        # Unknown TikTok subdomain: never generate outbound proxy probes or
+        # invent arbitrary proxy subdomains; keep tracking cleanup only.
+        return cleaned_url, None
 
     def _swap_host(new_host: str) -> str:
         return urllib.parse.urlunparse((
@@ -1396,12 +1540,11 @@ async def _convert_tiktok_async(url: str) -> tuple[str | None, str]:
                 continue
             served_by_proxy = True
             if final_url:
-                final_host = urllib.parse.urlparse(final_url).netloc.lower()
-                final_bare = (
-                    final_host[4:] if final_host.startswith("www.") else final_host
-                )
+                final_host = _url_hostname(final_url)
+                final_bare = _bare_host(final_host)
+                proxy_bare = _bare_host(proxy)
                 served_by_proxy = (
-                    final_bare == proxy or final_bare.endswith("." + proxy)
+                    final_bare == proxy_bare or final_bare.endswith("." + proxy_bare)
                 )
             if served_by_proxy:
                 fixed = _swap_host(host)
@@ -1414,8 +1557,9 @@ async def _convert_tiktok_async(url: str) -> tuple[str | None, str]:
                     served_by_proxy=True,
                 )
                 return fixed, cleaned_url
-            if redirect_fallback is None:
-                redirect_fallback = (final_url or _swap_host(host), proxy, og_url)
+            if (final_url and _is_valid_html_destination("tiktok", proxy, host, path, final_url)
+                    and redirect_fallback is None):
+                redirect_fallback = (cleaned_url, proxy, og_url)
         except Exception as e:  # noqa: BLE001
             last_error = type(e).__name__
             logger.warning("TikTok proxy %s probe failed (%s)", proxy, last_error)
@@ -1430,7 +1574,7 @@ async def _convert_tiktok_async(url: str) -> tuple[str | None, str]:
             fixed=fixed,
             served_by_proxy=False,
         )
-        return fixed, cleaned_url
+        return fixed, None
 
     _log_evt(
         "tiktok_all_fail",
@@ -1557,8 +1701,8 @@ def _retry_proxy_targets(platform: str, fixed_url: str) -> tuple[str, ...]:
     if platform != PLATFORM_TIKTOK:
         return ()
 
-    host = (urllib.parse.urlparse(fixed_url).hostname or "").lower().rstrip(".")
-    for proxy in tuple(TIKTOK_PROXY_ORDER) + _TIKTOK_PROXY_DOMAINS + _TIKTOK_LEGACY_PROXIES:
+    host = _url_hostname(fixed_url)
+    for proxy in ("tiktok.com",) + tuple(TIKTOK_PROXY_ORDER) + _TIKTOK_PROXY_DOMAINS + _TIKTOK_LEGACY_PROXIES:
         proxy = proxy.lower().rstrip(".")
         if host == proxy:
             prefix = ""
@@ -1567,7 +1711,9 @@ def _retry_proxy_targets(platform: str, fixed_url: str) -> tuple[str, ...]:
             prefix = host[:-len(proxy)]
             break
     else:
-        prefix = ""
+        return ()
+    if prefix not in _ALLOWED_TIKTOK_PREFIXES:
+        return ()
     return tuple(prefix + proxy for proxy in TIKTOK_PROXY_ORDER)
 
 
