@@ -612,3 +612,211 @@ def test_sqlite_schema_version_indexes_wal_and_concurrent_writers(monkeypatch, t
     assert bot._delete_token_lookup_sync(-10, 1019) == 1
     bot._wal_checkpoint_sync()
     assert sqlite3.connect(db_file).execute("SELECT COUNT(*) FROM delete_tokens").fetchone()[0] == 20
+
+
+# ---- 6. Round 2 regressions: serial config rollback, breaker ordering, dedup & FIFO retry ----
+
+
+def test_max_active_updates_config_wiring_and_invalid_values(monkeypatch):
+    # Invalid values fail fast BEFORE init_db().
+    init_called = []
+    monkeypatch.setattr(bot, "init_db", lambda: init_called.append(True))
+    for bad in ("0", "-1", "17", "abc", "1\n", " 1 "):
+        init_called.clear()
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:ABCdef")
+        monkeypatch.setenv("FIXUPXER_MODE", "polling")
+        monkeypatch.setenv("FIXUPXER_MAX_ACTIVE_UPDATES", bad)
+        with pytest.raises(SystemExit):
+            bot.main()
+        assert init_called == []
+
+    # Valid value 1 is passed to _PerChatFairUpdateProcessor by main().
+    captured = {}
+
+    class _FakeBuilder:
+        def token(self, v):
+            return self
+
+        def concurrent_updates(self, proc):
+            captured["processor"] = proc
+            return self
+
+        def connection_pool_size(self, v):
+            return self
+
+        def get_updates_connection_pool_size(self, v):
+            return self
+
+        def post_shutdown(self, cb):
+            return self
+
+        def build(self):
+            return SimpleNamespace(
+                job_queue=None,
+                add_error_handler=lambda *a, **kw: None,
+                add_handler=lambda *a, **kw: None,
+                run_polling=lambda: None,
+                run_webhook=lambda **kw: None,
+            )
+
+    monkeypatch.setattr(bot, "init_db", lambda: None)
+    monkeypatch.setattr(bot, "Application", SimpleNamespace(builder=lambda: _FakeBuilder()))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:ABCdef")
+    monkeypatch.setenv("FIXUPXER_MODE", "polling")
+    monkeypatch.setenv("FIXUPXER_MAX_ACTIVE_UPDATES", "1")
+    bot.main()
+    assert isinstance(captured["processor"], bot._PerChatFairUpdateProcessor)
+    assert captured["processor"]._max_active_updates == 1
+
+
+def test_max_active_updates_one_enforces_serial_processing_across_chats():
+    async def run():
+        processor = bot._PerChatFairUpdateProcessor(max_active_updates=1)
+        await processor.initialize()
+        active = 0
+        max_active = 0
+
+        async def work():
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.02)
+            active -= 1
+
+        await asyncio.gather(
+            processor.process_update(
+                SimpleNamespace(update_id=1, effective_chat=SimpleNamespace(id=-10)), work(),
+            ),
+            processor.process_update(
+                SimpleNamespace(update_id=2, effective_chat=SimpleNamespace(id=-20)), work(),
+            ),
+            processor.process_update(
+                SimpleNamespace(update_id=3, effective_chat=SimpleNamespace(id=-30)), work(),
+            ),
+        )
+        assert max_active == 1
+        await processor.shutdown()
+
+    _run(run())
+
+
+def test_circuit_breaker_reverse_order_parallel_probes_preserve_newer_below_threshold_fail(monkeypatch):
+    clock = [5000.0]
+    monkeypatch.setattr(bot.time, "monotonic", lambda: clock[0])
+    health = bot._IG_HEALTH
+    proxy = "proxy.example"
+
+    # Probe A starts at t=5000, Probe B starts at t=5005 and fails at t=5010 (below threshold).
+    t_a_start = clock[0]
+    clock[0] = 5005.0
+    t_b_start = clock[0]
+    clock[0] = 5010.0
+    health.circuit_record_fail(proxy, start_ts=t_b_start)
+    assert len(health.circuit_get(proxy)["fails"]) == 1
+
+    # Stale Probe A finishes with OK at t=5015: must NOT wipe Probe B's newer failure!
+    clock[0] = 5015.0
+    health.circuit_record_ok(proxy, start_ts=t_a_start)
+    assert len(health.circuit_get(proxy)["fails"]) == 1
+
+    # Fresh Probe C started at t=5020 succeeds -> clears failures cleanly.
+    clock[0] = 5020.0
+    health.circuit_record_ok(proxy, start_ts=5020.0)
+    assert health.circuit_get(proxy)["fails"] == []
+
+
+def test_active_update_id_never_evicted_and_dropped_queue_overflow_allows_redelivery():
+    async def run():
+        processor = bot._PerChatFairUpdateProcessor(
+            max_active_updates=4, max_per_chat_queue=1, dedup_maxsize=2,
+        )
+        await processor.initialize()
+        a_started = asyncio.Event()
+        release_a = asyncio.Event()
+        runs: list[int] = []
+
+        async def slow_first():
+            runs.append(1)
+            a_started.set()
+            await release_a.wait()
+
+        async def quick(uid: int):
+            runs.append(uid)
+
+        # Start slow update_id=1 on chat -1.
+        t1 = asyncio.create_task(
+            processor.process_update(
+                SimpleNamespace(update_id=1, effective_chat=SimpleNamespace(id=-1)),
+                slow_first(),
+            )
+        )
+        await asyncio.wait_for(a_started.wait(), timeout=1.0)
+
+        # Complete 3 other updates on other chats (> dedup_maxsize=2) while update 1 is still active.
+        for uid in (10, 11, 12):
+            await processor.process_update(
+                SimpleNamespace(update_id=uid, effective_chat=SimpleNamespace(id=-uid)),
+                quick(uid),
+            )
+
+        # Duplicate redelivery of still-active update_id=1 MUST be rejected!
+        await processor.process_update(
+            SimpleNamespace(update_id=1, effective_chat=SimpleNamespace(id=-1)),
+            quick(999),
+        )
+        assert 999 not in runs
+
+        # While chat -1 queue is full (max_per_chat_queue=1), update_id=50 is dropped.
+        await processor.process_update(
+            SimpleNamespace(update_id=50, effective_chat=SimpleNamespace(id=-1)),
+            quick(50),
+        )
+        assert 50 not in runs
+
+        # Drain chat -1, then redeliver update_id=50 — MUST execute now!
+        release_a.set()
+        await asyncio.wait_for(t1, timeout=1.0)
+        await processor.process_update(
+            SimpleNamespace(update_id=50, effective_chat=SimpleNamespace(id=-1)),
+            quick(50),
+        )
+        assert 50 in runs
+        await processor.shutdown()
+
+    _run(run())
+
+
+def test_fifo_concurrent_retry_callbacks_with_slow_query_answer_produce_one_edit(monkeypatch):
+    clock = [7000.0]
+    monkeypatch.setattr(bot.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(bot, "_RETRY_MIN_INTERVAL_SECONDS", 1.0)
+
+    update, context, _, token, cb1, q1 = _prepare_x_retry()
+    cb2, q2 = _callback(update, token)
+    cb1.update_id = 5001
+    cb2.update_id = 5002
+    cb1.effective_chat = update.effective_chat
+    cb2.effective_chat = update.effective_chat
+
+    async def slow_answer(text):
+        # First query.answer() takes longer than _RETRY_MIN_INTERVAL_SECONDS!
+        clock[0] += 2.0
+        await asyncio.sleep(0.01)
+
+    q1.answer = AsyncMock(side_effect=slow_answer)
+    context.bot.edit_message_text = AsyncMock(return_value=SimpleNamespace(message_id=101))
+
+    async def run():
+        processor = bot._PerChatFairUpdateProcessor()
+        await processor.initialize()
+        await asyncio.gather(
+            processor.process_update(cb1, bot.retry_callback(cb1, context)),
+            processor.process_update(cb2, bot.retry_callback(cb2, context)),
+        )
+        await processor.shutdown()
+
+    _run(run())
+    assert context.bot.edit_message_text.await_count == 1
+    assert q1.answer.await_args.args[0] == "Reposted with another proxy."
+    assert q2.answer.await_args.args[0] == "Please wait before trying another proxy."
+

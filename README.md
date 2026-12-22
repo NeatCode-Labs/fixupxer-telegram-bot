@@ -77,7 +77,7 @@ At the time of 0.3.2, unknown and functional parameters, such as `img_index` and
 - **No reply on already‑clean URLs.** Pasting a tracking‑free URL on a non‑converted platform (e.g. `https://example.com/page`) silently does nothing — the bot only intervenes when it has something to add.
 - **At most three links requiring processing are attempted per message.** Identical URL strings are deduplicated. If the cap is reached, the original stays in the chat, including additional links.
 - **Incomplete delivery keeps the original.** Proxy failures, conversion/send errors, failed metadata writes and oversized replies all prevent automatic deletion. A very long message can receive a compact link-only reply while its complete text remains in the original.
-- **Telegram limits still apply.** Reposts are spaced per chat. Explicit `RetryAfter` responses receive at most two retries, each with a requested wait of at most 30 seconds. Ambiguous network failures are not automatically retried because Telegram may already have accepted the message. Updates are processed concurrently across chats (up to 16 active chats at once) while keeping strict FIFO order within each chat; in-memory `update_id` deduplication prevents duplicate webhook deliveries during a process lifetime and resets on restart.
+- **Telegram limits still apply.** Reposts are spaced per chat. Explicit `RetryAfter` responses receive at most two retries, each with a requested wait of at most 30 seconds. Ambiguous network failures are not automatically retried because Telegram may already have accepted the message. Updates are processed concurrently across chats (up to `FIXUPXER_MAX_ACTIVE_UPDATES`, default `16`, configurable down to `1` for serial processing without reverting security hardening) while keeping strict FIFO order within each chat; in-memory `update_id` deduplication prevents duplicate webhook deliveries during a process lifetime and resets on restart.
 - **URL extraction uses visible text.** Links hidden behind a formatted text label are not extracted from Telegram message entities.
 
 ## 📱 How It Works
@@ -314,6 +314,7 @@ The bot's operational log messages omit raw URLs, message text, usernames and ex
 | `FIXUPXER_DISABLE_STATS` | `0` | Set to `1` to skip SQLite initialisation/writes and persistent delete tokens; existing data remains untouched. |
 | `FIXUPXER_DB_PATH` | `<repo>/bot_stats.db` | Override the SQLite path (used in Docker to point at a mounted volume). |
 | `FIXUPXER_LOG_LEVEL` | `INFO` | Python `logging` level (`DEBUG`, `INFO`, `WARNING`, …). |
+| `FIXUPXER_MAX_ACTIVE_UPDATES` | `16` | Maximum concurrently active chat workers (`1`–`16`). Set to `1` to revert to serial update processing while keeping all security fixes active. |
 | `FIXUPXER_MODE` | `polling` | `polling` (default) or `webhook` (requires `requirements-webhook.txt`). Unknown values fail fast before startup. |
 | `FIXUPXER_WEBHOOK_URL` | — | Public `https://` URL on a Telegram-supported port (`80`, `88`, `443`, `8443`), no credentials/query/fragment (required when `FIXUPXER_MODE=webhook`). |
 | `FIXUPXER_WEBHOOK_LISTEN` | `127.0.0.1` | Local webhook bind address on native hosts. In Docker webhook mode, set `0.0.0.0` inside the container and isolate via host-loopback port publishing or a private Docker network. |

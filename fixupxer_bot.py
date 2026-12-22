@@ -1136,12 +1136,12 @@ class _ProxyHealthChecker:
             return
         c["fails"] = [t for t in c["fails"] if now - t <= _IG_CIRCUIT_FAIL_WINDOW]
         c["fails"].append(now)
+        c["last_transition_ts"] = now
         if len(c["fails"]) >= _IG_CIRCUIT_FAIL_THRESHOLD and c["state"] != "open":
             c["state"] = "open"
             c["opened_ts"] = now
             c["fails"] = []
             c["probe_in_flight"] = False
-            c["last_transition_ts"] = now
             logger.warning(
                 "%s proxy %s circuit OPEN (>=5 fails in 60s)", self._name, proxy,
             )
@@ -2663,11 +2663,13 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     except RetryAfter:
         state.last_click_at = time.monotonic()
         await _answer_callback(query, "Telegram is rate-limiting this retry; try again shortly.")
+        state.last_click_at = time.monotonic()
         return
     except BadRequest as error:
         if not _is_message_not_modified(error):
             state.last_click_at = time.monotonic()
             await _answer_callback(query, "Telegram could not update this repost. Try again shortly.")
+            state.last_click_at = time.monotonic()
             return
         # A previous ambiguous request may already have been accepted by
         # Telegram.  A later explicit click returning this no-op response is
@@ -2676,11 +2678,13 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     except TelegramError:
         state.last_click_at = time.monotonic()
         await _answer_callback(query, "Telegram could not update this repost. Try again shortly.")
+        state.last_click_at = time.monotonic()
         return
     except Exception as error:  # noqa: BLE001 - transport mocks may raise other errors
         state.last_click_at = time.monotonic()
         logger.warning("Proxy retry edit failed (%s)", type(error).__name__)
         await _answer_callback(query, "Telegram could not update this repost. Try again shortly.")
+        state.last_click_at = time.monotonic()
         return
     finally:
         state.in_flight = False
@@ -2692,6 +2696,10 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if _retry_states.get(state.token) is state:
         _retry_states.move_to_end(state.token, last=True)
     await _answer_callback(query, "Reposted with another proxy.")
+    # Refresh last_click_at after query.answer completes so a queued rapid
+    # double-click released from the per-chat FIFO immediately after a slow
+    # answer() still observes the throttle window.
+    state.last_click_at = time.monotonic()
 
 
 async def process_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2919,7 +2927,7 @@ class _PerChatFairUpdateProcessor(BaseUpdateProcessor):
         self,
         *,
         max_active_updates: int = 16,
-        max_queued_updates: int = 256,
+        max_queued_updates: int = 1024,
         max_per_chat_queue: int = 32,
         dedup_maxsize: int = 10_000,
         dedup_ttl_seconds: float = 3600.0,
@@ -2931,6 +2939,7 @@ class _PerChatFairUpdateProcessor(BaseUpdateProcessor):
         self._dedup_ttl_seconds = dedup_ttl_seconds
         self._active_semaphore: asyncio.Semaphore | None = None
         self._chat_queues: dict[int, collections.deque[asyncio.Event]] = {}
+        self._active_updates: set[int] = set()
         self._seen_updates: collections.OrderedDict[int, float] = collections.OrderedDict()
         self._shutting_down = False
 
@@ -2939,11 +2948,14 @@ class _PerChatFairUpdateProcessor(BaseUpdateProcessor):
             self._active_semaphore = asyncio.Semaphore(self._max_active_updates)
         return self._active_semaphore
 
-    def _is_duplicate_update(self, update: object) -> bool:
+    @staticmethod
+    def _extract_update_id(update: object) -> int | None:
         update_id = getattr(update, "update_id", None)
-        if not isinstance(update_id, int) or isinstance(update_id, bool):
-            return False
-        now = time.monotonic()
+        if isinstance(update_id, int) and not isinstance(update_id, bool):
+            return update_id
+        return None
+
+    def _prune_seen_updates(self, now: float) -> None:
         cutoff = now - self._dedup_ttl_seconds
         while self._seen_updates:
             oldest_key, oldest_ts = next(iter(self._seen_updates.items()))
@@ -2951,13 +2963,22 @@ class _PerChatFairUpdateProcessor(BaseUpdateProcessor):
                 self._seen_updates.pop(oldest_key, None)
             else:
                 break
-        if update_id in self._seen_updates:
-            return True
+
+    def _is_duplicate_id(self, update_id: int | None) -> bool:
+        if update_id is None:
+            return False
+        self._prune_seen_updates(time.monotonic())
+        return update_id in self._active_updates or update_id in self._seen_updates
+
+    def _record_completed_id(self, update_id: int | None) -> None:
+        if update_id is None:
+            return
+        now = time.monotonic()
+        self._prune_seen_updates(now)
         self._seen_updates[update_id] = now
         self._seen_updates.move_to_end(update_id)
         while len(self._seen_updates) > self._dedup_maxsize:
             self._seen_updates.popitem(last=False)
-        return False
 
     async def initialize(self) -> None:
         self._shutting_down = False
@@ -2974,30 +2995,46 @@ class _PerChatFairUpdateProcessor(BaseUpdateProcessor):
         if self._shutting_down:
             _close_unawaited_coroutine(coroutine)
             return
-        if self._is_duplicate_update(update):
+        update_id = self._extract_update_id(update)
+        if self._is_duplicate_id(update_id):
             _close_unawaited_coroutine(coroutine)
             return
 
         chat_id = _extract_update_chat_id(update)
         if chat_id is None:
-            if self._shutting_down:
-                _close_unawaited_coroutine(coroutine)
-                return
-            async with self._get_active_semaphore():
+            if update_id is not None:
+                self._active_updates.add(update_id)
+            started = False
+            try:
                 if self._shutting_down:
-                    _close_unawaited_coroutine(coroutine)
                     return
-                await coroutine
+                async with self._get_active_semaphore():
+                    if self._shutting_down:
+                        return
+                    started = True
+                    await coroutine
+            finally:
+                if not started:
+                    _close_unawaited_coroutine(coroutine)
+                if update_id is not None:
+                    self._active_updates.discard(update_id)
+                    if started:
+                        self._record_completed_id(update_id)
             return
 
         queue = self._chat_queues.get(chat_id)
-        if queue is None:
-            queue = collections.deque()
-            self._chat_queues[chat_id] = queue
-        if len(queue) >= self._max_per_chat_queue:
+        if queue is not None and len(queue) >= self._max_per_chat_queue:
+            # Drop BEFORE recording update_id so a later redelivery after the
+            # queue drains is not permanently suppressed.
             logger.warning("Per-chat update queue full; dropping update")
             _close_unawaited_coroutine(coroutine)
             return
+        if queue is None:
+            queue = collections.deque()
+            self._chat_queues[chat_id] = queue
+
+        if update_id is not None:
+            self._active_updates.add(update_id)
 
         turn = asyncio.Event()
         queue.append(turn)
@@ -3017,6 +3054,10 @@ class _PerChatFairUpdateProcessor(BaseUpdateProcessor):
         finally:
             if not started:
                 _close_unawaited_coroutine(coroutine)
+            if update_id is not None:
+                self._active_updates.discard(update_id)
+                if started:
+                    self._record_completed_id(update_id)
             q = self._chat_queues.get(chat_id)
             if q is not None:
                 if q and q[0] is turn:
@@ -3035,6 +3076,8 @@ class _PerChatFairUpdateProcessor(BaseUpdateProcessor):
 _TELEGRAM_WEBHOOK_PORTS = frozenset({None, 80, 88, 443, 8443})
 _WEBHOOK_SECRET_RE = re.compile(r"[A-Za-z0-9_-]{1,256}\Z")
 _WEBHOOK_PATH_RE = re.compile(r"(?:/?|/?[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*/?)\Z")
+_MAX_ACTIVE_UPDATES_MIN = 1
+_MAX_ACTIVE_UPDATES_MAX = 16
 
 
 @dataclass(frozen=True)
@@ -3043,6 +3086,7 @@ class _RuntimeConfig:
 
     token: str
     mode: str
+    max_active_updates: int = 16
     webhook_url: str | None = None
     webhook_listen: str = "127.0.0.1"
     webhook_port: int = 8443
@@ -3108,10 +3152,36 @@ def _resolve_runtime_config(env: dict[str, str] | os._Environ[str] | None = None
             "Set it in your shell or in a .env file (see README)."
         )
 
+    raw_max_active = source.get("FIXUPXER_MAX_ACTIVE_UPDATES")
+    if raw_max_active is None or raw_max_active == "":
+        max_active_updates = _MAX_ACTIVE_UPDATES_MAX
+    else:
+        if _has_forbidden_config_chars(raw_max_active):
+            raise SystemExit(
+                f"FIXUPXER_MAX_ACTIVE_UPDATES must be an integer between "
+                f"{_MAX_ACTIVE_UPDATES_MIN} and {_MAX_ACTIVE_UPDATES_MAX}."
+            )
+        try:
+            max_active_updates = int(raw_max_active)
+        except ValueError as exc:
+            raise SystemExit(
+                f"FIXUPXER_MAX_ACTIVE_UPDATES must be an integer between "
+                f"{_MAX_ACTIVE_UPDATES_MIN} and {_MAX_ACTIVE_UPDATES_MAX}."
+            ) from exc
+        if not (_MAX_ACTIVE_UPDATES_MIN <= max_active_updates <= _MAX_ACTIVE_UPDATES_MAX):
+            raise SystemExit(
+                f"FIXUPXER_MAX_ACTIVE_UPDATES must be between "
+                f"{_MAX_ACTIVE_UPDATES_MIN} and {_MAX_ACTIVE_UPDATES_MAX}."
+            )
+
     raw_mode = source.get("FIXUPXER_MODE", "")
     mode = (raw_mode.strip() or "polling").lower()
     if mode == "polling":
-        return _RuntimeConfig(token=token, mode="polling")
+        return _RuntimeConfig(
+            token=token,
+            mode="polling",
+            max_active_updates=max_active_updates,
+        )
     if mode != "webhook":
         raise SystemExit(
             f"Unsupported FIXUPXER_MODE {raw_mode!r}; expected 'polling' or 'webhook'."
@@ -3202,6 +3272,7 @@ def _resolve_runtime_config(env: dict[str, str] | os._Environ[str] | None = None
     return _RuntimeConfig(
         token=token,
         mode="webhook",
+        max_active_updates=max_active_updates,
         webhook_url=webhook_url,
         webhook_listen=listen,
         webhook_port=port,
@@ -3219,7 +3290,9 @@ def main() -> None:
     application = (
         Application.builder()
         .token(config.token)
-        .concurrent_updates(_PerChatFairUpdateProcessor())
+        .concurrent_updates(
+            _PerChatFairUpdateProcessor(max_active_updates=config.max_active_updates)
+        )
         .connection_pool_size(32)
         .get_updates_connection_pool_size(4)
         .post_shutdown(_post_shutdown)
