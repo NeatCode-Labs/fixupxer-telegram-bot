@@ -19,6 +19,7 @@ from cleaners.base import CleanerUtils
     "https://example.com/page%26utm_source=1",
     "https://example.com/image.jpg&itok=abc123",
     "https://example.com/page#frag&utm_source=1",
+    "https://example.com/a&utm_source=x#tab?view=1",
     "https://example.com/page&utm_source=foo/bar",
     "https://example.com/page&flagonly&utm_source=1",
 ])

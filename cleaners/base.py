@@ -94,14 +94,16 @@ class CleanerUtils:
         """Conservatively fix `https://example.com/page&utm_source=x` (missing `?`).
 
         Rewrites the first `&` to `?` ONLY when:
-        (a) `?` is absent before `#`,
+        (a) `?` is absent from the URL,
         (b) `&` is after `://` and before `#`,
         (c) the remaining segment up to `#` (or end) consists strictly of
             `key=value` pairs with no `/` anywhere in keys or values, and
         (d) at least one decoded key belongs to the conservative tracking set.
         """
+        if "?" in url:
+            return url
         before_frag, _, _ = url.partition("#")
-        if "?" in before_frag or "&" not in before_frag:
+        if "&" not in before_frag:
             return url
         scheme_idx = before_frag.find("://")
         if scheme_idx == -1:
