@@ -669,6 +669,7 @@ _NON_PUBLIC_V6_NETWORKS = (
     ipaddress.IPv6Network("2001:db8::/32"),      # Documentation
     ipaddress.IPv6Network("fc00::/7"),           # Unique local
     ipaddress.IPv6Network("fe80::/10"),          # Link-local
+    ipaddress.IPv6Network("fec0::/10"),          # Deprecated site-local (RFC 3879)
     ipaddress.IPv6Network("ff00::/8"),           # Multicast
 )
 

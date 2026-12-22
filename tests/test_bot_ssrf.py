@@ -108,6 +108,7 @@ class _FakeInnerBackend(httpcore.AsyncNetworkBackend):
     "::1",
     "fe80::1",
     "fe80::1%eth0",
+    "fec0::1",                # Deprecated site-local (RFC 3879)
     "fc00::1",
     "fd12:3456::1",
     "ff02::1",                # IPv6 multicast (is_global=True in Python 3.12!)
@@ -296,6 +297,17 @@ def test_backend_blocks_non_standard_ports_and_unix_sockets() -> None:
 def test_redirect_and_og_video_ssrf_never_contact_private_targets(monkeypatch) -> None:
     """Neither a 302 Location nor an HTML og:video pointing at metadata IP is ever fetched."""
     fetched: list[str] = []
+    rejected_urls: list[str] = []
+    orig_validate = bot._validate_probe_url
+
+    def spy_validate(url: str):
+        try:
+            return orig_validate(url)
+        except ValueError:
+            rejected_urls.append(url)
+            raise
+
+    monkeypatch.setattr(bot, "_validate_probe_url", spy_validate)
 
     def handler(request: httpx.Request) -> httpx.Response:
         fetched.append(str(request.url))
@@ -307,9 +319,9 @@ def test_redirect_and_og_video_ssrf_never_contact_private_targets(monkeypatch) -
             return httpx.Response(
                 200,
                 headers={"Content-Type": "text/html"},
-                text=(
-                    '<meta property="og:video" '
-                    'content="http://127.0.0.1:6379/secret.mp4">'
+                stream=httpx.ByteStream(
+                    b'<meta property="og:video" '
+                    b'content="http://127.0.0.1:6379/secret.mp4">'
                 ),
             )
         raise AssertionError(f"Unexpected request to {request.url}")
@@ -324,6 +336,10 @@ def test_redirect_and_og_video_ssrf_never_contact_private_targets(monkeypatch) -
     assert passed_r is False
     assert passed_v is False
     assert fetched == ["https://proxy.example/p/redir/", "https://proxy.example/p/vid/"]
+    assert rejected_urls == [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:6379/secret.mp4",
+    ]
 
 
 def test_probe_client_uses_safe_transport_and_trust_env_false() -> None:
