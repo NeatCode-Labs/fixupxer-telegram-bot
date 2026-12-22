@@ -91,8 +91,8 @@ def test_redirect_html_and_video_share_one_deadline(monkeypatch):
             requests.append(path)
             if path == "/p/test":
                 await asyncio.sleep(0.12)
-                return httpx.Response(302, headers={"location": "/page"}, stream=redirect)
-            if path == "/page":
+                return httpx.Response(302, headers={"location": "/reel/test"}, stream=redirect)
+            if path == "/reel/test":
                 return httpx.Response(200, headers={"content-type": "text/html"}, stream=html)
             if path == "/video":
                 return httpx.Response(
@@ -114,7 +114,7 @@ def test_redirect_html_and_video_share_one_deadline(monkeypatch):
 
         assert result == (False, None, None)
         assert video_started.is_set() and video_cancelled.is_set()
-        assert requests == ["/p/test", "/page", "/video", "/movie.mp4"]
+        assert requests == ["/p/test", "/reel/test", "/video", "/movie.mp4"]
         assert redirect.closed and html.closed and video_redirect.closed
         assert redirect.reads == video_redirect.reads == 0
         assert html.reads == 1

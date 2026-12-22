@@ -203,3 +203,79 @@ def test_tiktok_unknown_subdomain_never_probes_and_has_no_retry_targets(monkeypa
 def test_tiktok_allowed_prefixes_preserved_in_retry_targets(url: str, expected_prefix: str) -> None:
     targets = bot._retry_proxy_targets(bot.PLATFORM_TIKTOK, url)
     assert targets == tuple(expected_prefix + p for p in bot.TIKTOK_PROXY_ORDER)
+
+
+# ---- Round 2 strict proxy-side resource match, finite proxy hosts, bounded neg cache ----
+
+
+@pytest.mark.parametrize("platform_name,proxy,host,path,bad_dest", [
+    # Same-proxy redirects to profile / non-resource pages must fail!
+    ("ig", "toinstagram.com", "toinstagram.com", "/reel/ABC/", "https://toinstagram.com/alice/"),
+    ("ig", "toinstagram.com", "toinstagram.com", "/reel/ABC/", "https://toinstagram.com/home"),
+    ("tiktok", "tnktok.com", "tnktok.com", "/@u/video/123", "https://tnktok.com/@u"),
+    # Arbitrary proxy subdomains are outside the finite allowlist!
+    ("ig", "toinstagram.com", "toinstagram.com", "/reel/ABC/", "https://evil.toinstagram.com/reel/ABC/"),
+    ("tiktok", "tnktok.com", "tnktok.com", "/@u/video/123", "https://evil.tnktok.com/@u/video/123"),
+    # Short TikTok links landing on non-canonical pages must fail!
+    ("tiktok", "tnktok.com", "vm.tnktok.com", "/ZM1/", "https://www.tiktok.com/discover"),
+    ("tiktok", "tnktok.com", "vm.tnktok.com", "/ZM1/", "https://www.tiktok.com/@someone"),
+    ("tiktok", "tnktok.com", "vm.tnktok.com", "/ZM1/", "https://tnktok.com/t/other"),
+])
+def test_strict_proxy_resource_and_host_allowlist_rejects_and_never_caches_positive(
+    monkeypatch, platform_name: str, proxy: str, host: str, path: str, bad_dest: str,
+) -> None:
+    health = bot._IG_HEALTH if platform_name == "ig" else bot._TT_HEALTH
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == f"https://{host}{path}":
+            return httpx.Response(302, headers={"Location": bad_dest})
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/html"},
+            stream=httpx.ByteStream(b'<meta property="og:image" content="https://cdn.example/x.jpg">'),
+        )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            monkeypatch.setattr(bot, "_probe_http_client", client)
+            return await health.probe(proxy, path, host=host)
+
+    passed, og, _ = _run(run())
+    assert passed is False
+    assert og is None
+    assert health.event_counts_1h(proxy) == (0, 1)
+    cached = health._cache_get((host, path))
+    assert cached is None or cached["passed"] is False
+
+
+def test_tiktok_short_link_direct_serve_and_canonical_redirect_still_pass() -> None:
+    assert bot._is_valid_html_destination(
+        "tiktok", "tnktok.com", "vm.tnktok.com", "/ZM1/", "https://vm.tnktok.com/ZM1/",
+    ) is True
+    assert bot._is_valid_html_destination(
+        "tiktok", "tnktok.com", "vm.tnktok.com", "/ZM1/", "https://www.tiktok.com/@u/video/987654",
+    ) is True
+    assert bot._is_valid_html_destination(
+        "ig", "toinstagram.com", "toinstagram.com", "/alice/reel/ABC/", "https://toinstagram.com/reel/ABC/",
+    ) is True
+    assert bot._is_valid_html_destination(
+        "ig", "toinstagram.com", "toinstagram.com", "/share/reel/opaqueToken", "https://toinstagram.com/reel/XYZ/",
+    ) is True
+
+
+def test_negative_cache_tracker_is_bounded_and_prunes_expired_without_reaccess(monkeypatch) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(bot.time, "monotonic", lambda: clock[0])
+    checker = bot._ProxyHealthChecker("ig", ttl_seconds=600)
+    checker._neg_expires = bot._FallbackTTLDict(maxsize=5, ttl=bot._NEGATIVE_CACHE_TTL_SECONDS)
+
+    for i in range(10):
+        checker._cache_set(("proxy.example", f"/p/fail{i}/"), False, None, None)
+    assert len(checker._neg_expires) <= 5
+
+    # Advance past TTL and insert one fresh key; old expired keys are pruned automatically
+    # without needing to look them up again.
+    clock[0] += bot._NEGATIVE_CACHE_TTL_SECONDS + 1
+    checker._cache_set(("proxy.example", "/p/fresh/"), False, None, None)
+    assert list(checker._neg_expires.keys()) == [("proxy.example", "/p/fresh/")]
+

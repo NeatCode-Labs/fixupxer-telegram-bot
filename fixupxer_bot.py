@@ -1014,6 +1014,15 @@ def _extract_platform_resource_id(platform_name: str, path: str) -> tuple[str, s
     return None
 
 
+def _is_allowed_proxy_host(platform_name: str, proxy: str, final_host: str) -> bool:
+    """Finite allowlist of hostnames allowed to serve HTML directly for a proxy."""
+    proxy_bare = _bare_host(proxy)
+    final_low = final_host.lower().rstrip(".")
+    if platform_name == "tiktok":
+        return final_low in {f"{pfx}{proxy_bare}" for pfx in _ALLOWED_TIKTOK_PREFIXES}
+    return final_low in (proxy_bare, f"www.{proxy_bare}")
+
+
 def _is_valid_html_destination(
     platform_name: str, proxy: str, request_host: str, input_path: str, final_url: str,
 ) -> bool:
@@ -1027,9 +1036,7 @@ def _is_valid_html_destination(
     final_host = (parsed.hostname or "").lower().rstrip(".")
     if not final_host:
         return False
-    proxy_bare = _bare_host(proxy)
-    final_bare = _bare_host(final_host)
-    served_by_proxy = final_bare == proxy_bare or final_bare.endswith("." + proxy_bare)
+    served_by_proxy = _is_allowed_proxy_host(platform_name, proxy, final_host)
     if platform_name == "ig":
         allowed_origin = final_host in _IG_ORIGIN_HOSTS
         blocked_prefixes = _IG_BLOCKED_DEST_PREFIXES
@@ -1050,21 +1057,19 @@ def _is_valid_html_destination(
 
     req_id = _extract_platform_resource_id(platform_name, input_path)
     fin_id = _extract_platform_resource_id(platform_name, final_path)
-    if req_id is not None:
-        if not served_by_proxy and fin_id != req_id:
-            return False
-        if served_by_proxy and fin_id is not None and fin_id != req_id:
-            return False
+    if req_id is not None and fin_id != req_id:
+        return False
 
     if platform_name == "tiktok" and req_id is None:
-        # Short TikTok links (vm./vt. or /t/...) that resolve onto a non-short
-        # TikTok origin/proxy host must land on a canonical media/short path.
+        # Short TikTok links (vm./vt. or /t/...) that redirect must land on a
+        # canonical media resource (/@user/video/<id> or /photo/<id>), never a
+        # profile, homepage, discover feed or arbitrary path.
         req_low = request_host.lower().rstrip(".")
-        if (req_low.startswith(("vm.", "vt.")) or _TT_SHORT_T_PATH_RE.fullmatch(input_path or "")) and (
-            final_path != (input_path or "/")
-            and fin_id is None
-            and _TT_SHORT_T_PATH_RE.fullmatch(final_path) is None
-        ):
+        is_short = req_low.startswith(("vm.", "vt.")) or bool(
+            _TT_SHORT_T_PATH_RE.fullmatch(input_path or "")
+        )
+        same_short_target = final_host == req_low and final_path == (input_path or "/")
+        if is_short and not same_short_target and fin_id is None:
             return False
     return True
 
@@ -1083,9 +1088,12 @@ class _ProxyHealthChecker:
             self._url_health = _cachetools.TTLCache(maxsize=2000, ttl=ttl_seconds)
         else:
             self._url_health = {}  # fallback: only used when verify disabled
-        # Separate negative-entry expiry tracker so failed/rejected probes expire
-        # after _NEGATIVE_CACHE_TTL_SECONDS without polluting cached dict shape.
-        self._neg_expires: dict[tuple[str, str], float] = {}
+        # Bounded negative-entry TTL tracker so failed/rejected probes expire
+        # after _NEGATIVE_CACHE_TTL_SECONDS without polluting cached dict shape
+        # or growing without bound when _url_health evicts entries.
+        self._neg_expires: _FallbackTTLDict = _FallbackTTLDict(
+            maxsize=2000, ttl=_NEGATIVE_CACHE_TTL_SECONDS,
+        )
         # Per-proxy circuit state: {proxy: {state, opened_ts, fails: list[ts]}}
         self._circuit: dict[str, dict] = {}
         # Per-(host, path) inflight probe Events for thundering-herd dedup.
@@ -1225,12 +1233,9 @@ class _ProxyHealthChecker:
         if entry is None:
             self._neg_expires.pop(cache_key, None)
             return None
-        if not entry.get("passed"):
-            expires_at = self._neg_expires.get(cache_key)
-            if expires_at is not None and time.monotonic() >= expires_at:
-                self._url_health.pop(cache_key, None)
-                self._neg_expires.pop(cache_key, None)
-                return None
+        if not entry.get("passed") and cache_key not in self._neg_expires:
+            self._url_health.pop(cache_key, None)
+            return None
         return entry
 
     def _cache_set(
@@ -1250,7 +1255,7 @@ class _ProxyHealthChecker:
         if passed:
             self._neg_expires.pop(cache_key, None)
         else:
-            self._neg_expires[cache_key] = time.monotonic() + _NEGATIVE_CACHE_TTL_SECONDS
+            self._neg_expires[cache_key] = True
 
     # ---- probe ----
 
@@ -1600,14 +1605,11 @@ async def _convert_instagram_async(url: str) -> tuple[str | None, str]:
                 continue
             # Detect whether the proxy actually served the embed itself or
             # 302'd back to instagram.com (common for /reel/ paths).
+            if final_url and not _is_valid_html_destination("ig", proxy, proxy, path, final_url):
+                continue
             served_by_proxy = True
             if final_url:
-                final_host = _url_hostname(final_url)
-                final_bare = _bare_host(final_host)
-                proxy_bare = _bare_host(proxy)
-                served_by_proxy = (
-                    final_bare == proxy_bare or final_bare.endswith("." + proxy_bare)
-                )
+                served_by_proxy = _is_allowed_proxy_host("ig", proxy, _url_hostname(final_url))
             if served_by_proxy:
                 fixed = _instagram_url_with_proxy(clean_original, proxy)
                 _log_evt(
@@ -1619,8 +1621,7 @@ async def _convert_instagram_async(url: str) -> tuple[str | None, str]:
                     served_by_proxy=True,
                 )
                 return fixed, clean_original
-            if (final_url and _is_valid_html_destination("ig", proxy, proxy, path, final_url)
-                    and redirect_fallback is None):
+            if final_url and redirect_fallback is None:
                 redirect_fallback = (clean_original, proxy, og_url)
         except Exception as e:  # noqa: BLE001
             last_error = type(e).__name__
@@ -1730,14 +1731,11 @@ async def _convert_tiktok_async(url: str) -> tuple[str | None, str]:
             passed, og_url, final_url = await _tt_probe(proxy, path, host=host)
             if not passed:
                 continue
+            if final_url and not _is_valid_html_destination("tiktok", proxy, host, path, final_url):
+                continue
             served_by_proxy = True
             if final_url:
-                final_host = _url_hostname(final_url)
-                final_bare = _bare_host(final_host)
-                proxy_bare = _bare_host(proxy)
-                served_by_proxy = (
-                    final_bare == proxy_bare or final_bare.endswith("." + proxy_bare)
-                )
+                served_by_proxy = _is_allowed_proxy_host("tiktok", proxy, _url_hostname(final_url))
             if served_by_proxy:
                 fixed = _swap_host(host)
                 _log_evt(
@@ -1749,8 +1747,7 @@ async def _convert_tiktok_async(url: str) -> tuple[str | None, str]:
                     served_by_proxy=True,
                 )
                 return fixed, cleaned_url
-            if (final_url and _is_valid_html_destination("tiktok", proxy, host, path, final_url)
-                    and redirect_fallback is None):
+            if final_url and redirect_fallback is None:
                 redirect_fallback = (cleaned_url, proxy, og_url)
         except Exception as e:  # noqa: BLE001
             last_error = type(e).__name__
