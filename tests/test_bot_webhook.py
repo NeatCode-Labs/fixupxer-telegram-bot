@@ -327,3 +327,14 @@ def test_docker_files_support_optional_webhook_build_and_loopback_publishing():
     assert '127.0.0.1:8443:8443' in compose
     assert 'FIXUPXER_WEBHOOK_LISTEN: "0.0.0.0"' in compose
     assert '"8443:8443"' not in compose.replace('"127.0.0.1:8443:8443"', "")
+
+
+def test_dockerignore_excludes_local_secrets_databases_and_venvs():
+    root = Path(bot.__file__).resolve().parent
+    entries = {
+        line.strip()
+        for line in (root / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    for required in (".env", ".env.*", "OPERATIONS.md", "*.db", "*.sqlite3", ".venv-*"):
+        assert required in entries
