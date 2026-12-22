@@ -225,6 +225,44 @@ def test_general_cleaner_respects_platform_functional_exceptions(url: str, expec
     assert deep_clean(url) == expected
 
 
+def test_clean_with_preserved_protects_overlapping_general_key_including_after_redirect() -> None:
+    """Prove clean_with_preserved genuinely prevents GeneralTrackingCleaner from
+    stripping a key that overlaps _COMMON_TRACKING/_PREFIXES (both direct and
+    after a GoogleSearchCleaner redirect changes the hostname)."""
+    class OverlappingDomainCleaner:
+        id = "overlapping_domain"
+        category = CleanerCategory.OTHER
+        domains = ("preserved.example",)
+
+        def matches(self, url: str) -> bool:
+            return CleanerUtils.extract_host(url) == "preserved.example"
+
+        def preserves_query_key(self, url: str, key: str) -> bool:
+            return key.lower() in {"utm_source", "wt_mode"}
+
+        def clean(self, url: str) -> str:
+            return url
+
+    target = "https://preserved.example/item?utm_source=functional&%77t_mode=full&fbclid=drop"
+    # Baseline without domain preserve callback MUST strip utm_source and wt_mode too.
+    assert GeneralTrackingCleaner.clean(target) == "https://preserved.example/item"
+
+    registry = CleanerRegistry()
+    registry.register_all([GoogleSearchCleaner, OverlappingDomainCleaner(), GeneralTrackingCleaner])
+    service = CleanerService(registry)
+
+    # Direct URL preserves overlapping keys while still stripping non-preserved fbclid.
+    assert service.deep_clean(target) == (
+        "https://preserved.example/item?utm_source=functional&%77t_mode=full"
+    )
+    # Redirect wrapper changes hostname mid-pass; CleanerService must resolve callbacks
+    # against the post-redirect target host.
+    wrapped = "https://www.google.com/url?q=" + quote(target, safe="")
+    assert service.deep_clean(wrapped) == (
+        "https://preserved.example/item?utm_source=functional&%77t_mode=full"
+    )
+
+
 @pytest.mark.parametrize(("url", "expected"), [
     (
         "https://youtu.be/dQw4w9WgXcQ?index=2&list=PL123&custom=a%26b&si=x#t=42",

@@ -99,14 +99,22 @@ from cleaners import deep_clean
         "https://www.reddit.com/r/android/search?q=kotlin&ref=drop&custom=keep",
         "https://www.reddit.com/r/android/search?q=kotlin&custom=keep",
     ),
-    # X/Twitter fxtwitter & vxtwitter canonicalization
+    # X/Twitter fxtwitter & vxtwitter canonicalization (including leading-zero default ports)
     (
         "https://fxtwitter.com/user/status/12345?horizon=1&s=20&random=drop#frag",
         "https://fxtwitter.com/user/status/12345?horizon=1#frag",
     ),
     (
+        "https://fxtwitter.com:0443/alice/status/123?horizon=1&opaque=drop#media",
+        "https://fxtwitter.com:0443/alice/status/123?horizon=1#media",
+    ),
+    (
         "https://vxtwitter.com/user/status/12345?lang=en&s=20&random=drop#frag",
         "https://vxtwitter.com/user/status/12345?lang=en#frag",
+    ),
+    (
+        "https://vxtwitter.com:0443/alice/status/123?lang=en&opaque=drop#media",
+        "https://vxtwitter.com:0443/alice/status/123?lang=en#media",
     ),
 ])
 def test_android_bot_cleaner_parity_vectors(url: str, expected: str) -> None:

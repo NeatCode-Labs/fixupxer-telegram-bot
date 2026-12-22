@@ -100,6 +100,16 @@ def test_fxtwitter_and_vxtwitter_posts_canonicalize_with_fragment_and_horizon_pa
     assert TwitterCleaner.clean(
         "https://vxtwitter.com/alice/status/123?horizon=1&lang=en&s=19&opaque=drop#media"
     ) == "https://vxtwitter.com/alice/status/123?lang=en#media"
+    # Numeric default ports with leading zeros match Android TwitterCleaner.kt parity.
+    assert TwitterCleaner.clean(
+        "https://fxtwitter.com:0443/alice/status/123?horizon=1&opaque=drop#media"
+    ) == "https://fxtwitter.com:0443/alice/status/123?horizon=1#media"
+    assert TwitterCleaner.clean(
+        "https://vxtwitter.com:0443/alice/status/123?lang=en&opaque=drop#media"
+    ) == "https://vxtwitter.com:0443/alice/status/123?lang=en#media"
+    assert TwitterCleaner.clean(
+        "https://x.com:0443/alice/status/123?lang=en&opaque=drop"
+    ) == "https://x.com:0443/alice/status/123?lang=en"
     # Special routes on fxtwitter/vxtwitter still use selective cleanup.
     assert TwitterCleaner.clean(
         "https://fxtwitter.com/search?q=kotlin&future=keep&s=19#state"

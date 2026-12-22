@@ -115,8 +115,8 @@ class _TwitterCleaner(AggressiveCleaner):
             if port not in (None, default_port):
                 return None
             authority = parsed.netloc.lower()
-            expected_authority = f"{host}:{port}" if port is not None else host
-            if authority != expected_authority:
+            host_part, has_colon, port_part = authority.partition(":")
+            if host_part != host or (has_colon and not (port_part.isascii() and port_part.isdigit())):
                 return None
         except ValueError:
             return None
