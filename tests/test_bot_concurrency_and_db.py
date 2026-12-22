@@ -762,6 +762,80 @@ def test_circuit_breaker_counts_overlapping_parallel_503_failures_and_opens(monk
     assert health.circuit_get(proxy)["state"] == "open"
 
 
+def test_same_tick_stale_ok_cannot_close_open_breaker_and_half_open_recovers(monkeypatch):
+    clock = [5996.0]
+    monkeypatch.setattr(bot, "_monotonic", lambda: clock[0])
+    health = bot._IG_HEALTH
+    proxy = "proxy.example"
+
+    # 4 prior failures at t=5996..5999
+    for i in range(4):
+        clock[0] = 5996.0 + i
+        health.circuit_record_fail(proxy, start_ts=clock[0])
+    assert health.circuit_get(proxy)["state"] == "closed"
+
+    # At t=6000 (identical tick resolution, e.g. Windows GetTickCount64):
+    # probes A and B start together; B finishes with 5th 503 and opens breaker.
+    clock[0] = 6000.0
+    a_started = asyncio.Event()
+    b_done = asyncio.Event()
+    ok_html = (
+        '<html><head>'
+        '<meta property="og:title" content="Post"/>'
+        '<meta property="og:image" content="https://cdn.example/img.jpg"/>'
+        '</head></html>'
+    )
+
+    async def handler(request):
+        if "/p/probeA/" in str(request.url):
+            a_started.set()
+            await b_done.wait()
+            clock[0] = 6001.0
+            return httpx.Response(
+                200,
+                stream=httpx.ByteStream(ok_html.encode("utf-8")),
+                headers={"content-type": "text/html"},
+            )
+        if "/p/probeB/" in str(request.url):
+            await a_started.wait()
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            stream=httpx.ByteStream(ok_html.encode("utf-8")),
+            headers={"content-type": "text/html"},
+        )
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            monkeypatch.setattr(bot, "_probe_http_client", client)
+            task_a = asyncio.create_task(health.probe(proxy, "/p/probeA/"))
+            await asyncio.wait_for(a_started.wait(), timeout=1.0)
+            res_b = await health.probe(proxy, "/p/probeB/")
+            assert res_b[0] is False
+            assert health.circuit_get(proxy)["state"] == "open"
+            b_done.set()
+            res_a = await task_a
+            # Probe A succeeded on the wire and reached circuit_record_ok, yet
+            # must NOT close the open breaker.
+            assert res_a[0] is True
+            assert health.circuit_get(proxy)["state"] == "open"
+            assert health.circuit_should_skip(proxy) is True
+
+            # Still skipped right before cooldown expires.
+            clock[0] = 6000.0 + bot._IG_CIRCUIT_OPEN_SECONDS - 1.0
+            assert health.circuit_should_skip(proxy) is True
+
+            # After cooldown expires, a valid half-open probe recovers to closed.
+            clock[0] = 6000.0 + bot._IG_CIRCUIT_OPEN_SECONDS + 1.0
+            assert health.circuit_should_skip(proxy) is False
+            res_c = await health.probe(proxy, "/p/probeC/")
+            assert res_c[0] is True
+            assert health.circuit_get(proxy)["state"] == "closed"
+            assert health.circuit_should_skip(proxy) is False
+
+    _run(run())
+
+
 def test_active_update_id_never_evicted_and_dropped_queue_overflow_allows_redelivery():
     async def run():
         processor = bot._PerChatFairUpdateProcessor(

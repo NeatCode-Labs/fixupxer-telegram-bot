@@ -1155,6 +1155,8 @@ class _ProxyHealthChecker:
         now = _monotonic()
         eff_start = now if start_ts is None else start_ts
         c = self.circuit_get(proxy)
+        if c["state"] == "half_open" and not is_half_open and start_ts is not None:
+            return
         if start_ts is not None and start_ts < max(c["last_transition_ts"], c["last_ok_start_ts"]):
             return
         if is_half_open or c["state"] == "half_open":
@@ -1182,15 +1184,31 @@ class _ProxyHealthChecker:
                 "%s proxy %s circuit OPEN (>=5 fails in 60s)", self._name, proxy,
             )
 
-    def circuit_record_ok(self, proxy: str, *, start_ts: float | None = None) -> None:
+    def circuit_record_ok(
+        self, proxy: str, *, start_ts: float | None = None, is_half_open: bool = False,
+    ) -> None:
         now = _monotonic()
         eff_start = now if start_ts is None else start_ts
         c = self.circuit_get(proxy)
-        if start_ts is not None and start_ts < max(c["last_transition_ts"], c["last_fail_start_ts"]):
+        state = c["state"]
+        # An open breaker may never be closed directly by a stale in-flight
+        # probe (even with identical monotonic tick resolution on Windows); it
+        # must transition through an exclusive half-open probe after cooldown.
+        if state == "open":
             return
-        if c["state"] != "closed":
+        if state == "half_open":
+            if not is_half_open and start_ts is not None:
+                return
+            if start_ts is not None and start_ts < c["last_transition_ts"]:
+                return
             logger.info("%s proxy %s circuit CLOSED (recovered)", self._name, proxy)
-            c["last_transition_ts"] = eff_start
+            c["last_transition_ts"] = now
+        else:
+            if start_ts is not None:
+                if start_ts < c["last_transition_ts"]:
+                    return
+                if c["last_fail_start_ts"] > 0.0 and start_ts <= c["last_fail_start_ts"]:
+                    return
         c["state"] = "closed"
         c["opened_ts"] = 0.0
         c["fails"] = []
@@ -1355,7 +1373,9 @@ class _ProxyHealthChecker:
                 )
 
             if passed:
-                self.circuit_record_ok(proxy, start_ts=start_ts)
+                self.circuit_record_ok(
+                    proxy, start_ts=start_ts, is_half_open=is_half_open_owner,
+                )
                 self.record_event(proxy, "ok")
             elif proxy_failed:
                 self.circuit_record_fail(
