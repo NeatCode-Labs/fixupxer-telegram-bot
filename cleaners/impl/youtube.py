@@ -4,7 +4,7 @@ from __future__ import annotations
 from ..base import CleanerCategory, CleanerUtils, UrlCleaner
 
 _TRACKING = frozenset({
-    "si", "pp", "feature", "app", "attribution_link",
+    "si", "is", "pp", "feature", "app", "attribution_link",
     "embeds_referring_euri", "embeds_referring_origin",
     "embeds_euri", "source_ve_path", "gclid", "ytclid",
     "share", "shared_via", "ref", "referer", "referrer",
@@ -48,8 +48,9 @@ _PRESERVE = frozenset({
     "p", "page", "sort", "view", "shelf_id", "nolist",
 })
 
-# Music adds "si" and "radio" back as preserved.
-_MUSIC_PRESERVE = _PRESERVE | {"radio", "si"}
+# Share identifiers (`si`, `is`) follow the same cleanup policy on YouTube and
+# YouTube Music (parity with Android YouTubeCleaner.kt); `radio` is in _PRESERVE.
+_MUSIC_PRESERVE = _PRESERVE
 
 class _YouTubeCleaner(UrlCleaner):
     id = "youtube"

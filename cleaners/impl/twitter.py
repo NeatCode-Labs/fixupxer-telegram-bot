@@ -76,6 +76,10 @@ _CANONICAL_ORIGIN_HOSTS = frozenset({
     "mobile.twitter.com",
     "m.twitter.com",
 })
+_LEGACY_CANONICAL_HOSTS = frozenset({
+    "fxtwitter.com",
+    "vxtwitter.com",
+})
 
 
 class _TwitterCleaner(AggressiveCleaner):
@@ -103,7 +107,8 @@ class _TwitterCleaner(AggressiveCleaner):
             ):
                 return None
             host = (parsed.hostname or "").lower()
-            if host not in _CANONICAL_ORIGIN_HOSTS:
+            is_legacy_frontend = host in _LEGACY_CANONICAL_HOSTS
+            if not is_legacy_frontend and host not in _CANONICAL_ORIGIN_HOSTS:
                 return None
             default_port = 80 if scheme == "http" else 443
             port = parsed.port
@@ -119,12 +124,18 @@ class _TwitterCleaner(AggressiveCleaner):
         if not _CANONICAL_POST_PATH.fullmatch(parsed.path):
             return None
 
-        kept = [
-            pair for pair in parsed.query.split("&")
-            if pair.partition("=")[0] in self._preserve
-        ] if parsed.query else []
+        kept: list[str] = []
+        if parsed.query:
+            for pair in parsed.query.split("&"):
+                raw_key = pair.partition("=")[0]
+                key = urllib.parse.unquote_plus(raw_key) if is_legacy_frontend else raw_key
+                if key in self._preserve or (host == "fxtwitter.com" and key == "horizon"):
+                    kept.append(pair)
         base = url.split("?", 1)[0].split("#", 1)[0]
-        return f"{base}?{'&'.join(kept)}" if kept else base
+        query = f"?{'&'.join(kept)}" if kept else ""
+        _, hash_marker, raw_fragment = url.partition("#")
+        fragment = f"#{raw_fragment}" if (is_legacy_frontend and hash_marker) else ""
+        return f"{base}{query}{fragment}"
 
 
 TwitterCleaner = _TwitterCleaner(

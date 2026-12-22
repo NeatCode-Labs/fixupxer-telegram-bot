@@ -1,7 +1,7 @@
-"""Facebook cleaner — 119 tracking params + 19 preserve params (parity with app)."""
+"""Facebook cleaner — synchronized with Android FacebookCleaner.kt (plus fb.watch)."""
 from __future__ import annotations
 
-from ..base import CleanerCategory
+from ..base import CleanerCategory, CleanerUtils
 from ._base import AggressiveCleaner
 
 _TRACKING = frozenset({
@@ -54,6 +54,7 @@ _TRACKING = frozenset({
     "sfnsn", "s", "hc", "hc_ref",
     "pn_ref", "aref", "medium", "linkshim", "next",
     "acontext", "paipv", "entrypoint", "fref", "rc",
+    "_rdr",
 })
 
 _PRESERVE = frozenset({
@@ -65,7 +66,24 @@ _PRESERVE = frozenset({
     "tab", "sk", "filter", "section",
 })
 
-FacebookCleaner = AggressiveCleaner(
+
+class _FacebookCleaner(AggressiveCleaner):
+    def clean(self, url: str) -> str:
+        if "?" not in url:
+            return url
+        preserve = self._preserve
+        tracking = self._tracking
+
+        def decide(key: str, pair: str) -> str | None:
+            if key in preserve:
+                return pair
+            if key in tracking or key.startswith("fb_"):
+                return None
+            return pair
+        return CleanerUtils.filter_query(url, decide)
+
+
+FacebookCleaner = _FacebookCleaner(
     id="facebook",
     category=CleanerCategory.SOCIAL_MEDIA,
     domains=("facebook.com", "fb.com", "fb.watch", "m.facebook.com"),

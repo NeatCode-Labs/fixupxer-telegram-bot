@@ -1,6 +1,7 @@
-"""General fallback cleaner — drops 106 universal tracking params + tracking prefixes.
+"""General fallback cleaner — synchronized with Android GeneralTrackingCleaner.kt.
 
-Unknown parameters and domain-specific functional exceptions are preserved.
+Removes universal tracking parameters, tracking prefixes, and `#Echobox=` fragments
+while preserving unknown parameters and domain-specific functional exceptions.
 """
 from __future__ import annotations
 
@@ -8,38 +9,28 @@ from collections.abc import Callable
 
 from ..base import CleanerCategory, CleanerUtils, UrlCleaner
 
-_COMMON_TRACKING = frozenset(key.lower() for key in {
-    # UTM
+_COMMON_TRACKING = frozenset({
     "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
     "utm_id", "utm_name", "utm_reader", "utm_brand", "utm_pubreferrer",
     "utm_swu", "utm_viz_id", "utm_referrer", "utm_social", "utm_social-type",
-    # Click IDs
-    "fbclid", "gclid", "dclid", "twclid", "msclkid", "yclid", "gbraid",
-    "wbraid", "ko_click_id", "epik", "pp", "gclsrc", "gad_source",
-    # Analytics
-    "_ga", "_gl", "_hsenc", "_hsmi", "__hssc", "__hstc", "mc_cid", "mc_eid",
-    "_openstat", "vgo_ee", "hsCtaTracking", "_ke", "_kx", "__hmb", "__hmc",
-    "__hmd", "__hml", "__s", "rb_clickid", "ai", "_bta_tid", "_bta_c",
-    # General
-    "ref", "referer", "referrer", "source", "src", "share", "si", "spm",
-    "campaign_id", "ad_id", "affiliate", "aff_id", "click_id", "clickid",
-    "session_id", "sessionid", "soc_src", "soc_trk", "trk", "trkInfo",
-    # Email
-    "eid", "mid", "ml_subscriber", "ml_subscriber_hash", "eh", "amp",
-    "amp_device_id", "usqp", "ved", "usp", "sa", "cid", "icid",
-    # Social & sharing
-    "shared_by", "share_id", "share_token", "__twitter_impression", "spJobID",
-    "spMailingID", "spReportId", "spUserID", "__tn__", "fb_action_ids",
-    # E-commerce
-    "irclickid", "irgwc", "ircid", "sharedid", "sscid", "wickedid",
-    "zanpid", "pepperjam_enterprise_affiliate", "ranMID", "ranEAID",
-    "ranSiteID", "shareasale_site_id", "shareasale_user_id",
+    "utm_source_platform", "utm_creative_format", "utm_marketing_tactic",
+    "fbclid", "gclid", "gclsrc", "gad_source", "dclid", "twclid", "msclkid",
+    "gad_campaignid", "srsltid", "ttclid", "li_fat_id", "sccid", "rdt_cid",
+    "ef_id", "s_kwcid",
+    "yclid", "gbraid", "wbraid", "ko_click_id", "epik", "_ga", "_gl",
+    "_hsenc", "_hsmi", "__hssc", "__hstc", "__hsfp", "hsctatracking", "mc_cid", "mc_eid",
+    "_openstat", "_ke", "_kx", "__s", "vgo_ee", "rb_clickid", "_bta_tid",
+    "_bta_c", "ml_subscriber", "ml_subscriber_hash", "oly_anon_id", "oly_enc_id",
+    "vero_conv", "vero_id", "wickedid", "irclickid", "irgwc", "sscid", "zanpid",
+    "sharedid", "ranmid", "raneaid", "ransiteid", "shareasale_site_id",
+    "shareasale_user_id", "spjobid", "spmailingid", "spreportid", "spuserid",
+    "__twitter_impression", "mkt_tok", "sfmc_activityid",
+    "guccounter", "guce_referrer", "guce_referrer_sig",
 })
 
 # Lowercase prefixes that mark a parameter as tracking regardless of suffix.
 _PREFIXES = (
-    "wt.", "pk_", "at_", "sc_", "campaign", "itm_", "elq",
-    "matomo_", "mtm_", "clk", "ito", "xtor", "piwik_", "dm_", "cx_",
+    "pk_", "mtm_", "matomo_", "piwik_", "wt.", "wt_", "itm_", "elq", "xtor", "at_",
 )
 
 
@@ -61,8 +52,14 @@ class _GeneralCleaner(UrlCleaner):
             if lc in _COMMON_TRACKING or any(lc.startswith(p) for p in _PREFIXES):
                 return None
             return pair
+
         # Always run filter_query so it can fix `&-without-?` malformations.
-        return CleanerUtils.filter_query(url, decide)
+        cleaned = CleanerUtils.filter_query(url, decide)
+        # Strip `#Echobox=...` fragment suffix (Android GeneralTrackingCleaner parity).
+        before_frag, marker, frag = cleaned.partition("#")
+        if marker and frag.startswith("Echobox="):
+            return before_frag
+        return cleaned
 
 
 GeneralTrackingCleaner = _GeneralCleaner()

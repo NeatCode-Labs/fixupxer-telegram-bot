@@ -82,7 +82,7 @@ def test_preserve_url_components_when_nothing_needs_cleaning(url: str) -> None:
         "https://example.com/page?q=one&q=two&flag&empty=#route?utm_source=y",
     ),
     (
-        "https://example.com/?hsCtaTracking=x&trkInfo=y&q=a%26b",
+        "https://example.com/?hsCtaTracking=x&mkt_tok=y&q=a%26b",
         "https://example.com/?q=a%26b",
     ),
 ])
@@ -212,11 +212,11 @@ def test_general_cleaner_runs_for_mapped_and_fallback_domains(url: str) -> None:
 @pytest.mark.parametrize(("url", "expected"), [
     ("https://facebook.com/post?ref=functional&utm_source=x",
      "https://facebook.com/post?ref=functional"),
-    ("https://reddit.com/r/test?ref=functional&utm_source=x",
-     "https://reddit.com/r/test?ref=functional"),
-    ("https://music.youtube.com/watch?v=abc&si=functional&utm_source=x",
-     "https://music.youtube.com/watch?v=abc&si=functional"),
-    ("https://youtube.com/watch?v=abc&si=tracking&utm_source=x",
+    ("https://reddit.com/r/test?ref=tracking&sort=top&utm_source=x",
+     "https://reddit.com/r/test?sort=top"),
+    ("https://music.youtube.com/watch?v=abc&si=tracking&radio=1&utm_source=x",
+     "https://music.youtube.com/watch?v=abc&radio=1"),
+    ("https://youtube.com/watch?v=abc&si=tracking&is=share&utm_source=x",
      "https://youtube.com/watch?v=abc"),
     ("https://facebook.com/post?%72ef=functional&utm_source=x",
      "https://facebook.com/post?%72ef=functional"),
@@ -277,9 +277,9 @@ def test_google_wrapper_decodes_only_the_target_value_once(host: str, key: str) 
 
 
 def test_google_redirect_to_platform_preserves_its_functional_exceptions() -> None:
-    target = "https://music.youtube.com/watch?v=abc&si=functional&utm_source=x"
+    target = "https://music.youtube.com/watch?v=abc&radio=1&si=tracking&utm_source=x"
     wrapper = "https://www.google.com/url?q=" + quote(target, safe="")
-    assert deep_clean(wrapper) == "https://music.youtube.com/watch?v=abc&si=functional"
+    assert deep_clean(wrapper) == "https://music.youtube.com/watch?v=abc&radio=1"
 
 
 @pytest.mark.parametrize("url", [

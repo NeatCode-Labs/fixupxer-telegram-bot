@@ -76,8 +76,6 @@ def test_x_search_query_stays_functional_on_selective_fallback() -> None:
 
 @pytest.mark.parametrize("origin", [
     "https://fixupx.com",
-    "https://fxtwitter.com",
-    "https://vxtwitter.com",
     "https://xcancel.com",
     "https://farside.link/nitter",
     "https://other.x.com",
@@ -93,6 +91,19 @@ def test_x_search_query_stays_functional_on_selective_fallback() -> None:
 def test_proxies_lookalikes_and_unexpected_authorities_keep_unknown_options(origin: str) -> None:
     url = f"{origin}/alice/status/123?future=keep&s=19#state"
     assert TwitterCleaner.clean(url) == f"{origin}/alice/status/123?future=keep#state"
+
+
+def test_fxtwitter_and_vxtwitter_posts_canonicalize_with_fragment_and_horizon_parity() -> None:
+    assert TwitterCleaner.clean(
+        "https://fxtwitter.com/alice/status/123?horizon=1&lang=en&s=19&opaque=drop#media"
+    ) == "https://fxtwitter.com/alice/status/123?horizon=1&lang=en#media"
+    assert TwitterCleaner.clean(
+        "https://vxtwitter.com/alice/status/123?horizon=1&lang=en&s=19&opaque=drop#media"
+    ) == "https://vxtwitter.com/alice/status/123?lang=en#media"
+    # Special routes on fxtwitter/vxtwitter still use selective cleanup.
+    assert TwitterCleaner.clean(
+        "https://fxtwitter.com/search?q=kotlin&future=keep&s=19#state"
+    ) == "https://fxtwitter.com/search?q=kotlin&future=keep#state"
 
 
 @pytest.mark.parametrize("url", [

@@ -1,9 +1,6 @@
-"""Lightweight cleaners for platforms without dedicated tracking lists in the app.
+"""Lightweight cleaners synchronized with Android ParameterRuleCatalog.kt (plus bot-only sites).
 
-Each entry below corresponds to a section in `SUPPORTED_PLATFORMS.md`. We keep
-unknown params (since these aren't fully spec'd) and only drop the documented
-tracking parameters — i.e. *non-aggressive* mode. This is the safest mirror of
-the app's behaviour for these "long tail" sites.
+Unknown and functional parameters are preserved; only documented tracking keys are removed.
 """
 from __future__ import annotations
 
@@ -13,7 +10,7 @@ from ..base import CleanerCategory, CleanerUtils, UrlCleaner
 
 
 class _DomainBlocklistCleaner(UrlCleaner):
-    """Match by domain set; remove any param in `tracking`; keep the rest."""
+    """Match by domain set; remove any param in `tracking` unless in `preserve`; keep the rest."""
 
     def __init__(
         self,
@@ -21,21 +18,29 @@ class _DomainBlocklistCleaner(UrlCleaner):
         category: CleanerCategory,
         domains: Sequence[str],
         tracking: Sequence[str],
+        preserve: Sequence[str] = (),
     ) -> None:
         self.id = id
         self.category = category
         self._domains = tuple(d.lower() for d in domains)
         self._tracking = frozenset(tracking)
+        self._preserve = frozenset(preserve)
 
     def matches(self, url: str) -> bool:
         return CleanerUtils.host_matches(url, self._domains)
+
+    def preserves_query_key(self, url: str, key: str) -> bool:
+        return key in self._preserve
 
     def clean(self, url: str) -> str:
         if "?" not in url:
             return url
         tracking = self._tracking
+        preserve = self._preserve
 
         def decide(key: str, pair: str) -> str | None:
+            if key in preserve:
+                return pair
             if key in tracking:
                 return None
             return pair
@@ -46,18 +51,14 @@ PinterestCleaner = _DomainBlocklistCleaner(
     id="pinterest",
     category=CleanerCategory.SOCIAL_MEDIA,
     domains=("pinterest.com", "pin.it"),
-    tracking=(
-        "e_t", "e_t_s", "e_t_cs", "ouuid", "cid",
-        "sfo", "sfo_s", "nic", "nic_v", "pin_unauth",
-        "dpi", "i", "w", "m", "n",
-    ),
+    tracking=("e_t", "e_t_s", "e_t_cs", "ouuid", "pin_unauth"),
 )
 
 SnapchatCleaner = _DomainBlocklistCleaner(
     id="snapchat",
     category=CleanerCategory.SOCIAL_MEDIA,
     domains=("snapchat.com", "snap.com"),
-    tracking=("share_id", "locale", "attachment_url"),
+    tracking=("share_id",),
 )
 
 DiscordCleaner = _DomainBlocklistCleaner(
@@ -78,7 +79,7 @@ WhatsAppCleaner = _DomainBlocklistCleaner(
     id="whatsapp",
     category=CleanerCategory.SOCIAL_MEDIA,
     domains=("wa.me", "whatsapp.com", "api.whatsapp.com"),
-    tracking=("app_absent", "link_medium", "link_source"),
+    tracking=("link_source", "link_medium"),
 )
 
 TwitchCleaner = _DomainBlocklistCleaner(
@@ -92,14 +93,15 @@ NetflixCleaner = _DomainBlocklistCleaner(
     id="netflix",
     category=CleanerCategory.VIDEO_PLATFORMS,
     domains=("netflix.com",),
-    tracking=("trackId", "tctx", "jb", "jbv", "dgs"),
+    tracking=("trkid", "tctx"),
 )
 
 SpotifyCleaner = _DomainBlocklistCleaner(
     id="spotify",
     category=CleanerCategory.OTHER,
     domains=("spotify.com", "open.spotify.com", "spotify.link"),
-    tracking=("si", "dl_branch", "dl_mobileapp", "go", "nd"),
+    tracking=("si", "dl_branch", "dl_mobileapp"),
+    preserve=("context", "uri"),
 )
 
 GitHubCleaner = _DomainBlocklistCleaner(
@@ -121,9 +123,10 @@ EbayCleaner = _DomainBlocklistCleaner(
     category=CleanerCategory.E_COMMERCE,
     domains=("ebay.com", "ebay.co.uk", "ebay.de"),
     tracking=(
-        "mkrid", "siteid", "mkcid", "mkevt", "mkpid",
-        "trksid", "campid", "toolid", "customid", "amdata",
+        "mkevt", "mkcid", "mkrid", "campid", "customid", "toolid", "ssspo",
+        "sssrc", "ssuid", "widget_ver", "media", "_trkparms", "_trksid",
     ),
+    preserve=("var", "selected", "hash", "epid"),
 )
 
 ShopifyCleaner = _DomainBlocklistCleaner(
@@ -142,37 +145,35 @@ AliExpressCleaner = _DomainBlocklistCleaner(
     category=CleanerCategory.E_COMMERCE,
     domains=("aliexpress.com", "aliexpress.us", "ae.aliexpress.com"),
     tracking=(
-        "spm", "scm", "scm_id", "scm-url", "pvid",
-        "algo_expid", "algo_pvid", "ns", "abbucket", "acm",
-        "utparam", "pos", "cv", "af", "mall_affr", "sk", "dp",
-        "terminal_id", "aff_fcid", "aff_fsk", "aff_platform",
-        "aff_trace_key", "shareId", "businessType", "title",
-        "srcSns", "image", "sourceType", "spreadType", "templateId",
+        "spm", "srcSns", "businessType", "templateKey", "aff_fcid", "aff_fsk",
+        "aff_platform", "aff_trace_key", "terminal_id", "afSmartRedirect",
+        "utparam-url", "pdp_npi", "afTraceInfo", "algo_pvid",
+        "algo_exp_id", "algo_expid", "curPageLogUid", "scm", "scm_id",
+        "scm-url", "utparam", "aff_short_key", "aff_request_id", "gps-id",
+        "ws_ab_test", "btsid", "mall_affr",
     ),
+    preserve=("sku_id", "currency", "language", "gatewayAdapt"),
 )
 
 BingCleaner = _DomainBlocklistCleaner(
     id="bing",
     category=CleanerCategory.SEARCH_ENGINES,
     domains=("bing.com",),
-    tracking=(
-        "cvid", "FORM", "qpvt", "qs", "sc", "sp", "sk",
-        "ghsh", "ghacc", "ghpl", "ghpr", "ghc", "ghhc", "ghpos",
-    ),
+    tracking=("cvid",),
 )
 
 DuckDuckGoCleaner = _DomainBlocklistCleaner(
     id="duckduckgo",
     category=CleanerCategory.SEARCH_ENGINES,
     domains=("duckduckgo.com",),
-    tracking=("t", "ia", "iax", "atb", "v7-it"),
+    tracking=("t", "atb"),
 )
 
 MediumCleaner = _DomainBlocklistCleaner(
     id="medium",
     category=CleanerCategory.NEWS_MEDIA,
     domains=("medium.com",),
-    tracking=("source", "sk", "source_user_id", "source_post_link"),
+    tracking=("source", "sk"),
 )
 
 ALL_MISC = (
