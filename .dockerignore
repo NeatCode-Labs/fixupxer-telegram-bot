@@ -4,8 +4,11 @@ venv
 .venv
 .venv-*
 __pycache__
+**/__pycache__
 *.pyc
+**/*.pyc
 *.pyo
+**/*.pyo
 .pytest_cache
 .ruff_cache
 tests
@@ -16,7 +19,13 @@ AGENTS.md
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
+*.sqlite3-journal
+*.bak*

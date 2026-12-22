@@ -336,5 +336,26 @@ def test_dockerignore_excludes_local_secrets_databases_and_venvs():
         for line in (root / ".dockerignore").read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.strip().startswith("#")
     }
-    for required in (".env", ".env.*", "OPERATIONS.md", "*.db", "*.sqlite3", ".venv-*"):
+    for required in (
+        ".env",
+        ".env.*",
+        "OPERATIONS.md",
+        "*.db",
+        "*.db-wal",
+        "*.db-shm",
+        "*.db-journal",
+        "*.sqlite",
+        "*.sqlite-wal",
+        "*.sqlite-shm",
+        "*.sqlite-journal",
+        "*.sqlite3",
+        "*.sqlite3-wal",
+        "*.sqlite3-shm",
+        "*.sqlite3-journal",
+        "*.bak*",
+        "**/__pycache__",
+        "**/*.pyc",
+        "**/*.pyo",
+        ".venv-*",
+    ):
         assert required in entries
