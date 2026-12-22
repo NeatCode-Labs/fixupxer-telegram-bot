@@ -28,7 +28,15 @@ jobs:
       - name: Ruff (lint)
         run: ruff check .
 
-      - name: Pytest
+      - name: Pytest (polling dependencies)
         env:
           FIXUPXER_IG_VERIFY_EMBED: "0"
         run: pytest -q
+
+      - name: Install webhook dependencies and verify
+        env:
+          FIXUPXER_IG_VERIFY_EMBED: "0"
+        run: |
+          pip install -r requirements-webhook.txt
+          python -c "import tornado; import telegram.ext"
+          pytest -q tests/test_bot_webhook.py

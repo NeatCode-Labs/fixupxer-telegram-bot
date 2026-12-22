@@ -1,6 +1,10 @@
 services:
   fixupxer:
-    build: .
+    build:
+      context: .
+      # Uncomment for webhook mode (installs requirements-webhook.txt / Tornado):
+      # args:
+      #   INSTALL_WEBHOOK: "1"
     image: fixupxer-tg-bot:latest
     container_name: fixupxer-tg-bot
     restart: unless-stopped
@@ -8,11 +12,17 @@ services:
       - .env
     environment:
       FIXUPXER_DB_PATH: /data/bot_stats.db
+      # Docker webhook mode: container 127.0.0.1 is isolated from the host.
+      # Bind 0.0.0.0 inside the container and restrict external reachability
+      # via host-loopback publishing (below) or an isolated Docker network
+      # shared with a TLS-terminating reverse proxy (no published ports).
+      # FIXUPXER_WEBHOOK_LISTEN: "0.0.0.0"
     volumes:
       - bot-data:/data
-    # Uncomment when running in webhook mode (FIXUPXER_MODE=webhook).
+    # Uncomment only when a TLS-terminating reverse proxy runs on the Docker
+    # host. Direct TLS on Tornado is not supported; never publish 0.0.0.0:8443.
     # ports:
-    #   - "8443:8443"
+    #   - "127.0.0.1:8443:8443"
 
 volumes:
   bot-data:

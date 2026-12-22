@@ -314,12 +314,12 @@ The bot's operational log messages omit raw URLs, message text, usernames and ex
 | `FIXUPXER_DISABLE_STATS` | `0` | Set to `1` to skip SQLite initialisation/writes and persistent delete tokens; existing data remains untouched. |
 | `FIXUPXER_DB_PATH` | `<repo>/bot_stats.db` | Override the SQLite path (used in Docker to point at a mounted volume). |
 | `FIXUPXER_LOG_LEVEL` | `INFO` | Python `logging` level (`DEBUG`, `INFO`, `WARNING`, …). |
-| `FIXUPXER_MODE` | `polling` | Set to `webhook` to use `run_webhook()` instead of long-polling; requires `requirements-webhook.txt`. |
-| `FIXUPXER_WEBHOOK_URL` | — | Public HTTPS URL Telegram will post updates to (required when `FIXUPXER_MODE=webhook`). |
-| `FIXUPXER_WEBHOOK_LISTEN` | `0.0.0.0` | Webhook bind address. |
-| `FIXUPXER_WEBHOOK_PORT` | `8443` | Webhook bind port. |
-| `FIXUPXER_WEBHOOK_PATH` | *(bot token)* | URL path component; defaults to the token to make the endpoint unguessable. |
-| `FIXUPXER_WEBHOOK_SECRET` | *(none)* | Optional `X-Telegram-Bot-Api-Secret-Token` value enforced by PTB. |
+| `FIXUPXER_MODE` | `polling` | `polling` (default) or `webhook` (requires `requirements-webhook.txt`). Unknown values fail fast before startup. |
+| `FIXUPXER_WEBHOOK_URL` | — | Public `https://` URL on a Telegram-supported port (`80`, `88`, `443`, `8443`), no credentials/query/fragment (required when `FIXUPXER_MODE=webhook`). |
+| `FIXUPXER_WEBHOOK_LISTEN` | `127.0.0.1` | Local webhook bind address on native hosts. In Docker webhook mode, set `0.0.0.0` inside the container and isolate via host-loopback port publishing or a private Docker network. |
+| `FIXUPXER_WEBHOOK_PORT` | `8443` | Local webhook bind port (`1`–`65535`) behind a reverse proxy. |
+| `FIXUPXER_WEBHOOK_PATH` | *(derived from `FIXUPXER_WEBHOOK_URL` path)* | Optional local route path when a reverse proxy rewrites the public path. Must contain only `[A-Za-z0-9_-]` segments separated by single `/` (never the bot token). |
+| `FIXUPXER_WEBHOOK_SECRET` | *(required in webhook mode)* | Mandatory `X-Telegram-Bot-Api-Secret-Token` value (`1`–`256` chars from `[A-Za-z0-9_-]`) enforced by PTB. |
 | `FIXUPXER_IG_PROXY_ORDER` | `toinstagram.com, adamlikes.men, instagram7.com` | Ordered Instagram proxy fallback list of validated bare hostnames. |
 | `FIXUPXER_TIKTOK_PROXY_ORDER` | `tnktok.com, tfxktok.com, tiktokez.com, kktiktok.com` | Ordered TikTok proxy fallback list (subdomain prefixes like `vm.` are preserved on rewrite). |
 | `FIXUPXER_TIKTOK_VERIFY_EMBED` | *(follows `FIXUPXER_IG_VERIFY_EMBED`)* | Set to `0` to skip the TikTok embed health-check. |
@@ -342,8 +342,20 @@ Each probe has a six-second total budget across its redirects, HTML read and
 optional video-header check. HTML reads stop at 64 KiB; image/video bodies and
 redirect response bodies are not downloaded. Compressed HTML that ignores the
 identity-encoding request is rejected rather than decompressed without a bound.
+Outbound probes pin validated public IP addresses at TCP connect time and block
+non-public ranges including `64:ff9b::/96`; DNS64/NAT64-only networks without
+native IPv4/IPv6 connectivity are not supported for outbound embed probes.
 Telegram payload debug logging remains disabled even when the bot's own log
 level is DEBUG.
+
+### Webhook Mode & Migration
+
+When `FIXUPXER_MODE=webhook` is enabled, install `requirements-webhook.txt` and configure a TLS-terminating reverse proxy in front of the bot (direct TLS on Tornado is not supported):
+
+- **Mandatory authentication:** Set `FIXUPXER_WEBHOOK_SECRET` to a random value matching `^[A-Za-z0-9_-]{1,256}$`. The bot refuses to start without it.
+- **Strict public URL and path:** `FIXUPXER_WEBHOOK_URL` must use `https://` on one of Telegram's supported ports (`80`, `88`, `443`, `8443`) with no credentials, query string or fragment. By default the local route is derived from `FIXUPXER_WEBHOOK_URL`'s path — never from `TELEGRAM_BOT_TOKEN`. If your reverse proxy rewrites the public path to a different internal path, set `FIXUPXER_WEBHOOK_PATH` explicitly to that internal path; both explicit and derived paths must consist only of `[A-Za-z0-9_-]` segments separated by single `/` (no `..`, `.`, `//` or regex metacharacters).
+- **Native vs Docker binding:** On a native host behind a local reverse proxy, leave `FIXUPXER_WEBHOOK_LISTEN=127.0.0.1`. In Docker, container `127.0.0.1` is isolated from the host: build with `--build-arg INSTALL_WEBHOOK=1`, set `FIXUPXER_WEBHOOK_LISTEN=0.0.0.0` inside the container, and restrict access either by publishing `127.0.0.1:8443:8443` for a host reverse proxy or by omitting `ports` on a private Docker network shared with a reverse-proxy container.
+- **Migration from older versions:** Older versions defaulted `FIXUPXER_WEBHOOK_PATH` to `TELEGRAM_BOT_TOKEN`. If your bot token was ever used in a webhook URL path or reverse-proxy config, **rotate the bot token via `@BotFather`**, update any reverse-proxy rewrite rules away from the old token path, and configure a dedicated path plus `FIXUPXER_WEBHOOK_SECRET`.
 
 ## 🐳 Docker
 
@@ -360,7 +372,7 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
-The bundled Dockerfile installs the polling dependencies. For a webhook deployment, build an image that installs `requirements-webhook.txt`, set the webhook environment variables and expose the configured port or use a reverse proxy that terminates TLS. Changing `FIXUPXER_MODE` alone does not install webhook dependencies.
+The bundled Dockerfile installs the polling dependencies by default (`INSTALL_WEBHOOK=0`). For a webhook deployment, build with `--build-arg INSTALL_WEBHOOK=1` (which installs `requirements-webhook.txt`), set `FIXUPXER_MODE=webhook`, `FIXUPXER_WEBHOOK_URL`, `FIXUPXER_WEBHOOK_SECRET` and `FIXUPXER_WEBHOOK_LISTEN=0.0.0.0`, and front the container with a TLS-terminating reverse proxy (via `127.0.0.1:8443:8443` on the host or a private Docker network without published ports). Changing `FIXUPXER_MODE` alone does not install webhook dependencies.
 
 ## ❓ Troubleshooting
 

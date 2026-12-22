@@ -1,5 +1,7 @@
 FROM python:3.12-slim
 
+ARG INSTALL_WEBHOOK=0
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -7,8 +9,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+COPY requirements.txt requirements-webhook.txt ./
+RUN if [ "$INSTALL_WEBHOOK" = "1" ]; then \
+        pip install --no-cache-dir -r requirements-webhook.txt; \
+    else \
+        pip install --no-cache-dir -r requirements.txt; \
+    fi
 
 COPY fixupxer_bot.py ./
 COPY cleaners/ ./cleaners/

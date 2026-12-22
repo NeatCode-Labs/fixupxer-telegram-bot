@@ -2587,20 +2587,167 @@ def _wal_checkpoint_sync() -> None:
         conn.close()
 
 
-def main() -> None:
-    """Start the bot."""
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
+_TELEGRAM_WEBHOOK_PORTS = frozenset({None, 80, 88, 443, 8443})
+_WEBHOOK_SECRET_RE = re.compile(r"[A-Za-z0-9_-]{1,256}\Z")
+_WEBHOOK_PATH_RE = re.compile(r"(?:/?|/?[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*/?)\Z")
+
+
+@dataclass(frozen=True)
+class _RuntimeConfig:
+    """Validated startup configuration for polling or webhook mode."""
+
+    token: str
+    mode: str
+    webhook_url: str | None = None
+    webhook_listen: str = "127.0.0.1"
+    webhook_port: int = 8443
+    webhook_path: str = ""
+    webhook_secret: str | None = None
+
+
+def _has_forbidden_config_chars(value: str) -> bool:
+    return any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch == "\\" for ch in value)
+
+
+def _validate_webhook_path(raw_path: str, token: str) -> str:
+    """Validate raw webhook path before stripping edge slashes.
+
+    PTB interpolates url_path directly into a Tornado route regex, so regex
+    metacharacters, traversal segments, repeated slashes, trailing newlines
+    and bot tokens must be rejected before stripping.
+    """
+    if _WEBHOOK_PATH_RE.fullmatch(raw_path) is None:
+        raise SystemExit(
+            "Invalid webhook path: use only ASCII letters, digits, '_' and '-' "
+            "segments separated by single '/' (no '..', '.', '//' or regex characters)."
+        )
+    normalized = raw_path.strip("/")
+    if normalized and normalized == token.strip("/"):
+        raise SystemExit(
+            "Webhook path must not match TELEGRAM_BOT_TOKEN. Use a dedicated "
+            "non-secret path and authenticate with FIXUPXER_WEBHOOK_SECRET."
+        )
+    return normalized
+
+
+def _resolve_runtime_config(env: dict[str, str] | os._Environ[str] | None = None) -> _RuntimeConfig:
+    """Validate mode and webhook settings before database or app startup."""
+    source = os.environ if env is None else env
+    token = source.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token:
         raise SystemExit(
             "TELEGRAM_BOT_TOKEN environment variable is required. "
             "Set it in your shell or in a .env file (see README)."
         )
 
+    raw_mode = source.get("FIXUPXER_MODE", "")
+    mode = (raw_mode.strip() or "polling").lower()
+    if mode == "polling":
+        return _RuntimeConfig(token=token, mode="polling")
+    if mode != "webhook":
+        raise SystemExit(
+            f"Unsupported FIXUPXER_MODE {raw_mode!r}; expected 'polling' or 'webhook'."
+        )
+
+    webhook_url = source.get("FIXUPXER_WEBHOOK_URL", "")
+    if not webhook_url:
+        raise SystemExit(
+            "FIXUPXER_MODE=webhook requires FIXUPXER_WEBHOOK_URL "
+            "(e.g. https://example.com/telegram)."
+        )
+    if _has_forbidden_config_chars(webhook_url):
+        raise SystemExit(
+            "FIXUPXER_WEBHOOK_URL contains forbidden whitespace, backslash or control characters."
+        )
+    parsed = urllib.parse.urlsplit(webhook_url)
+    if parsed.scheme.lower() != "https":
+        raise SystemExit("FIXUPXER_WEBHOOK_URL must use the https:// scheme.")
+    if not parsed.hostname:
+        raise SystemExit("FIXUPXER_WEBHOOK_URL must include a valid hostname.")
+    if parsed.username is not None or parsed.password is not None:
+        raise SystemExit("FIXUPXER_WEBHOOK_URL must not include credentials.")
+    try:
+        public_port = parsed.port
+    except ValueError as exc:
+        raise SystemExit("FIXUPXER_WEBHOOK_URL has an invalid port.") from exc
+    if public_port not in _TELEGRAM_WEBHOOK_PORTS:
+        raise SystemExit(
+            "FIXUPXER_WEBHOOK_URL port must be omitted or one of Telegram's "
+            "supported ports (80, 88, 443, 8443)."
+        )
+    if parsed.query or parsed.fragment:
+        raise SystemExit("FIXUPXER_WEBHOOK_URL must not contain a query string or fragment.")
+    if token in parsed.path:
+        raise SystemExit(
+            "FIXUPXER_WEBHOOK_URL must not contain TELEGRAM_BOT_TOKEN in its path. "
+            "Use a dedicated path and rotate the bot token via @BotFather if it was exposed."
+        )
+
+    secret = source.get("FIXUPXER_WEBHOOK_SECRET", "")
+    if not secret:
+        raise SystemExit(
+            "FIXUPXER_MODE=webhook requires FIXUPXER_WEBHOOK_SECRET "
+            "(1-256 characters from [A-Za-z0-9_-]). Migration: set a random "
+            "secret token, configure a non-secret webhook path, and rotate "
+            "TELEGRAM_BOT_TOKEN via @BotFather if it was previously used as a URL path."
+        )
+    if _WEBHOOK_SECRET_RE.fullmatch(secret) is None:
+        raise SystemExit(
+            "Invalid FIXUPXER_WEBHOOK_SECRET: must be 1-256 characters using "
+            "only ASCII letters, digits, '_' and '-'."
+        )
+
+    raw_listen = source.get("FIXUPXER_WEBHOOK_LISTEN")
+    if raw_listen is None or raw_listen == "":
+        listen = "127.0.0.1"
+    else:
+        if _has_forbidden_config_chars(raw_listen):
+            raise SystemExit("Invalid FIXUPXER_WEBHOOK_LISTEN bind address.")
+        listen = raw_listen
+
+    raw_port = source.get("FIXUPXER_WEBHOOK_PORT")
+    if raw_port is None or raw_port == "":
+        port = 8443
+    else:
+        if _has_forbidden_config_chars(raw_port):
+            raise SystemExit(
+                "FIXUPXER_WEBHOOK_PORT must be an integer between 1 and 65535."
+            )
+        try:
+            port = int(raw_port)
+        except ValueError as exc:
+            raise SystemExit(
+                "FIXUPXER_WEBHOOK_PORT must be an integer between 1 and 65535."
+            ) from exc
+        if not (1 <= port <= 65535):
+            raise SystemExit("FIXUPXER_WEBHOOK_PORT must be between 1 and 65535.")
+
+    explicit_path = source.get("FIXUPXER_WEBHOOK_PATH")
+    if explicit_path is not None and explicit_path != "":
+        url_path = _validate_webhook_path(explicit_path, token)
+    else:
+        url_path = _validate_webhook_path(parsed.path, token)
+
+    return _RuntimeConfig(
+        token=token,
+        mode="webhook",
+        webhook_url=webhook_url,
+        webhook_listen=listen,
+        webhook_port=port,
+        webhook_path=url_path,
+        webhook_secret=secret,
+    )
+
+
+def main() -> None:
+    """Start the bot."""
+    config = _resolve_runtime_config()
+
     init_db()
 
     application = (
         Application.builder()
-        .token(token)
+        .token(config.token)
         .post_shutdown(_post_shutdown)
         .build()
     )
@@ -2619,34 +2766,30 @@ def main() -> None:
     # Periodic proxy probe (IG + TikTok) closes circuit breakers without
     # waiting for real traffic. Disabled when both verify flags are off.
     if (IG_VERIFY_EMBED or TIKTOK_VERIFY_EMBED) and IG_PROBE_INTERVAL_SECONDS > 0:
-        application.job_queue.run_repeating(
-            _background_probe,
-            interval=IG_PROBE_INTERVAL_SECONDS,
-            first=10.0,
-            name="proxy_background_probe",
-        )
-
-    mode = os.environ.get("FIXUPXER_MODE", "polling").strip().lower()
-    if mode == "webhook":
-        webhook_url = os.environ.get("FIXUPXER_WEBHOOK_URL", "").strip()
-        if not webhook_url:
-            raise SystemExit(
-                "FIXUPXER_MODE=webhook requires FIXUPXER_WEBHOOK_URL "
-                "(e.g. https://example.com/telegram)."
+        if application.job_queue is not None:
+            application.job_queue.run_repeating(
+                _background_probe,
+                interval=IG_PROBE_INTERVAL_SECONDS,
+                first=10.0,
+                name="proxy_background_probe",
             )
-        listen = os.environ.get("FIXUPXER_WEBHOOK_LISTEN", "0.0.0.0")
-        port = int(os.environ.get("FIXUPXER_WEBHOOK_PORT", "8443"))
-        # url_path defaults to the bot token to keep the public URL unguessable
-        # if the operator doesn't provide a dedicated path component.
-        url_path = os.environ.get("FIXUPXER_WEBHOOK_PATH", token)
-        secret_token = os.environ.get("FIXUPXER_WEBHOOK_SECRET") or None
-        logger.info("Starting in webhook mode on port %s", port)
+        else:
+            logger.warning(
+                "job_queue is unavailable; periodic background proxy probes are disabled"
+            )
+
+    if config.mode == "webhook":
+        logger.info(
+            "Starting in webhook mode on %s:%s",
+            config.webhook_listen,
+            config.webhook_port,
+        )
         application.run_webhook(
-            listen=listen,
-            port=port,
-            url_path=url_path,
-            webhook_url=webhook_url,
-            secret_token=secret_token,
+            listen=config.webhook_listen,
+            port=config.webhook_port,
+            url_path=config.webhook_path,
+            webhook_url=config.webhook_url,
+            secret_token=config.webhook_secret,
         )
     else:
         application.run_polling()
