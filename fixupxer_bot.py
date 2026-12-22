@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 import asyncio
 import collections
+import concurrent.futures
 import contextlib
+import ipaddress
 import json
 import logging
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import time
 import urllib.parse
@@ -64,6 +67,11 @@ except ImportError:
     _httpx = None
 
 try:
+    import httpcore as _httpcore
+except ImportError:
+    _httpcore = None
+
+try:
     import cachetools as _cachetools
 except ImportError:
     _cachetools = None
@@ -98,6 +106,8 @@ def _parse_str_csv(raw: str | None, default: tuple[str, ...]) -> list[str]:
 
 
 _RETIRED_PROXY_DOMAINS = ("facebookez.com", "kkinstagram.com")
+_LOCAL_BLOCKED_HOSTS = frozenset({"localhost"})
+_LOCAL_BLOCKED_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
 _PROXY_ORIGIN_DOMAINS = (
     "instagram.com", "tiktok.com", "twitter.com", "x.com", "facebook.com",
     "fb.com", "fb.watch", "youtube.com", "youtu.be", "reddit.com", "redd.it",
@@ -122,8 +132,12 @@ def _parse_proxy_order(
             r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
             r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", domain,
         )
-        blocked = any(domain == p or domain.endswith("." + p) or p.endswith("." + domain)
-                      for p in _RETIRED_PROXY_DOMAINS + _PROXY_ORIGIN_DOMAINS + reserved)
+        blocked = (
+            domain in _LOCAL_BLOCKED_HOSTS
+            or domain.endswith(_LOCAL_BLOCKED_SUFFIXES)
+            or any(domain == p or domain.endswith("." + p) or p.endswith("." + domain)
+                   for p in _RETIRED_PROXY_DOMAINS + _PROXY_ORIGIN_DOMAINS + reserved)
+        )
         if valid and not blocked and platform is not None:
             try:
                 validator.configure_proxy_domains(**{platform: [*proxies, domain]})
@@ -185,9 +199,9 @@ IG_VERIFY_EMBED: bool = os.environ.get("FIXUPXER_IG_VERIFY_EMBED", "1") == "1"
 IG_CACHE_BUST: bool = os.environ.get("FIXUPXER_IG_CACHE_BUST") == "1"
 
 # Disable embed verification if dependencies are missing — log once at startup.
-if IG_VERIFY_EMBED and _httpx is None:
+if IG_VERIFY_EMBED and (_httpx is None or _httpcore is None):
     logger.warning(
-        "httpx is not installed; FIXUPXER_IG_VERIFY_EMBED disabled. "
+        "httpx/httpcore is not installed; FIXUPXER_IG_VERIFY_EMBED disabled. "
         "Install with: pip install httpx"
     )
     IG_VERIFY_EMBED = False
@@ -242,7 +256,7 @@ TIKTOK_VERIFY_EMBED: bool = os.environ.get(
     "FIXUPXER_TIKTOK_VERIFY_EMBED",
     os.environ.get("FIXUPXER_IG_VERIFY_EMBED", "1"),
 ) == "1"
-if TIKTOK_VERIFY_EMBED and (_httpx is None or _cachetools is None):
+if TIKTOK_VERIFY_EMBED and (_httpx is None or _httpcore is None or _cachetools is None):
     TIKTOK_VERIFY_EMBED = False  # same dependency requirement as the IG check
 # Background-probe path: must be a real, public video every proxy can serve.
 _TT_BG_PROBE_PATH: str = os.environ.get(
@@ -520,16 +534,279 @@ def _log_evt(evt: str, **fields) -> None:
     logger.info("%s", json.dumps({"evt": evt, **safe}, default=str))
 
 
+# Separate bounded executor for DNS resolution so stalled DNS lookups cannot
+# starve SQLite asyncio.to_thread calls on the default thread pool.
+_DNS_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+
+_ALLOWED_PROBE_PORTS = frozenset({80, 443})
+_NON_PUBLIC_V4_NETWORKS = (
+    ipaddress.IPv4Network("0.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("100.64.0.0/10"),      # CGNAT (RFC 6598)
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("169.254.0.0/16"),     # Link-local / cloud metadata
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.0.0.0/24"),       # IETF protocol assignments
+    ipaddress.IPv4Network("192.0.2.0/24"),       # TEST-NET-1
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("198.18.0.0/15"),      # Benchmarking
+    ipaddress.IPv4Network("198.51.100.0/24"),    # TEST-NET-2
+    ipaddress.IPv4Network("203.0.113.0/24"),     # TEST-NET-3
+    ipaddress.IPv4Network("224.0.0.0/4"),        # Multicast
+    ipaddress.IPv4Network("240.0.0.0/4"),        # Reserved / broadcast
+)
+_NON_PUBLIC_V6_NETWORKS = (
+    ipaddress.IPv6Network("::/128"),             # Unspecified
+    ipaddress.IPv6Network("::1/128"),            # Loopback
+    ipaddress.IPv6Network("64:ff9b::/96"),       # NAT64 well-known (RFC 6052)
+    ipaddress.IPv6Network("64:ff9b:1::/48"),     # NAT64 local-use (RFC 8215)
+    ipaddress.IPv6Network("100::/64"),           # Discard-only
+    ipaddress.IPv6Network("2001:db8::/32"),      # Documentation
+    ipaddress.IPv6Network("fc00::/7"),           # Unique local
+    ipaddress.IPv6Network("fe80::/10"),          # Link-local
+    ipaddress.IPv6Network("ff00::/8"),           # Multicast
+)
+
+
+def _get_dns_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _DNS_EXECUTOR
+    if _DNS_EXECUTOR is None:
+        _DNS_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="fixupxer-dns",
+        )
+    return _DNS_EXECUTOR
+
+
+def _is_public_ip(raw_ip: str) -> bool:
+    """Return True iff raw_ip is a strictly global, publicly routable IP."""
+    cleaned = raw_ip.strip().split("%", 1)[0]
+    if not cleaned:
+        return False
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return _is_public_ip(str(ip.ipv4_mapped))
+        if ip.sixtofour is not None and not _is_public_ip(str(ip.sixtofour)):
+            return False
+        if ip.teredo is not None:
+            server, client = ip.teredo
+            if not (_is_public_ip(str(server)) and _is_public_ip(str(client))):
+                return False
+        if any(ip in net for net in _NON_PUBLIC_V6_NETWORKS):
+            return False
+    else:
+        if any(ip in net for net in _NON_PUBLIC_V4_NETWORKS):
+            return False
+    return bool(
+        ip.is_global
+        and not (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        )
+    )
+
+
+def _normalize_probe_host(host: str) -> str:
+    """Normalize and validate a probe hostname before URL or TCP checks."""
+    if not host or re.search(r"[\x00-\x20\x7f\\/%]", host):
+        raise ValueError("Invalid probe host")
+    normalized = host.strip().lower().rstrip(".")
+    if not normalized:
+        raise ValueError("Invalid probe host")
+    if normalized in _LOCAL_BLOCKED_HOSTS or normalized.endswith(_LOCAL_BLOCKED_SUFFIXES):
+        raise ValueError("Blocked local probe host")
+    return normalized
+
+
+def _validate_probe_url(url: str) -> tuple[urllib.parse.SplitResult, str]:
+    """Enforce pre-flight SSRF policy on every probe URL and redirect hop."""
+    if not url or re.search(r"[\x00-\x20\x7f\\]", url):
+        raise ValueError("Invalid probe destination")
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if (scheme not in ("http", "https") or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None):
+        raise ValueError("Invalid probe destination")
+    port = parsed.port  # raises ValueError on malformed/out-of-range port
+    if port is not None and port not in _ALLOWED_PROBE_PORTS:
+        raise ValueError("Blocked probe port")
+    host = _normalize_probe_host(parsed.hostname)
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if not _is_public_ip(host):
+            raise ValueError("Blocked non-public probe IP")
+    return parsed, host
+
+
+if _httpcore is not None:
+    class _SafeAsyncNetworkBackend(_httpcore.AsyncNetworkBackend):
+        """Resolve DNS at connect time, reject any non-public IP, and pin TCP to validated IPs."""
+
+        def __init__(self, *, inner_backend=None, resolver=None) -> None:
+            self._inner = inner_backend
+            self._resolver = resolver
+
+        def _backend(self):
+            if self._inner is None:
+                from httpcore._backends.auto import AutoBackend
+                self._inner = AutoBackend()
+            return self._inner
+
+        async def _resolve(self, host: str, port: int, timeout: float | None):
+            if self._resolver is not None:
+                result = self._resolver(host, port)
+                if asyncio.iscoroutine(result) or isinstance(result, asyncio.Future):
+                    return await asyncio.wait_for(result, timeout=timeout)
+                return result
+            loop = asyncio.get_running_loop()
+            fut = loop.run_in_executor(
+                _get_dns_executor(),
+                socket.getaddrinfo,
+                host,
+                port,
+                0,
+                socket.SOCK_STREAM,
+            )
+            return await asyncio.wait_for(fut, timeout=timeout)
+
+        async def connect_tcp(
+            self,
+            host: str,
+            port: int,
+            timeout: float | None = None,
+            local_address: str | None = None,
+            socket_options=None,
+        ):
+            if port not in _ALLOWED_PROBE_PORTS:
+                raise _httpcore.ConnectError("Blocked probe port")
+            try:
+                normalized = _normalize_probe_host(host)
+            except ValueError as err:
+                raise _httpcore.ConnectError(str(err)) from err
+
+            deadline = None if timeout is None else time.monotonic() + timeout
+
+            def _remaining() -> float | None:
+                if deadline is None:
+                    return None
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise _httpcore.ConnectTimeout("Probe connect timed out")
+                return rem
+
+            try:
+                ipaddress.ip_address(normalized)
+            except ValueError:
+                is_literal = False
+            else:
+                is_literal = True
+
+            if is_literal:
+                if not _is_public_ip(normalized):
+                    raise _httpcore.ConnectError("Blocked non-public probe IP")
+                validated_ips = [normalized]
+            else:
+                try:
+                    infos = await self._resolve(normalized, port, _remaining())
+                except asyncio.TimeoutError as err:
+                    raise _httpcore.ConnectTimeout("Probe DNS resolution timed out") from err
+                except _httpcore.ConnectError:
+                    raise
+                except Exception as err:  # noqa: BLE001
+                    raise _httpcore.ConnectError("Probe DNS resolution failed") from err
+
+                validated_ips: list[str] = []
+                for info in infos or ():
+                    sockaddr = info[4] if isinstance(info, (tuple, list)) and len(info) >= 5 else None
+                    ip_raw = sockaddr[0] if isinstance(sockaddr, (tuple, list)) and sockaddr else None
+                    if not isinstance(ip_raw, str):
+                        raise _httpcore.ConnectError("Invalid DNS record for probe")
+                    ip_clean = ip_raw.split("%", 1)[0]
+                    if not _is_public_ip(ip_clean):
+                        raise _httpcore.ConnectError("Blocked non-public probe IP")
+                    if ip_clean not in validated_ips:
+                        validated_ips.append(ip_clean)
+                if not validated_ips:
+                    raise _httpcore.ConnectError("Empty DNS result for probe")
+
+            inner = self._backend()
+            last_error: Exception | None = None
+            for ip_addr in validated_ips:
+                try:
+                    return await inner.connect_tcp(
+                        ip_addr,
+                        port,
+                        timeout=_remaining(),
+                        local_address=local_address,
+                        socket_options=socket_options,
+                    )
+                except Exception as err:  # noqa: BLE001 - try next validated IP (e.g. IPv4 after IPv6)
+                    last_error = err
+            if isinstance(last_error, _httpcore.ConnectError):
+                raise last_error
+            raise _httpcore.ConnectError("Failed to connect to validated probe IP") from last_error
+
+        async def connect_unix_socket(
+            self, path: str, timeout: float | None = None, socket_options=None,
+        ):
+            raise _httpcore.ConnectError("Unix sockets are disabled for probes")
+
+        async def sleep(self, seconds: float) -> None:
+            await asyncio.sleep(seconds)
+
+
+if _httpx is not None and _httpcore is not None:
+    class _SafeAsyncHTTPTransport(_httpx.AsyncHTTPTransport):
+        """AsyncHTTPTransport pinned to _SafeAsyncNetworkBackend without overriding handle_async_request."""
+
+        def __init__(self, *, verify=True, network_backend=None, **kwargs) -> None:
+            kwargs["trust_env"] = False
+            super().__init__(verify=verify, **kwargs)
+            backend = network_backend if network_backend is not None else _SafeAsyncNetworkBackend()
+            old_pool = self._pool
+            limits = kwargs.get("limits")
+            max_connections = (
+                limits.max_connections if limits is not None else old_pool._max_connections
+            )
+            max_keepalive = (
+                limits.max_keepalive_connections
+                if limits is not None
+                else old_pool._max_keepalive_connections
+            )
+            keepalive_expiry = limits.keepalive_expiry if limits is not None else 5.0
+            self._pool = _httpcore.AsyncConnectionPool(
+                ssl_context=old_pool._ssl_context,
+                max_connections=max_connections,
+                max_keepalive_connections=max_keepalive,
+                keepalive_expiry=keepalive_expiry,
+                http1=kwargs.get("http1", True),
+                http2=kwargs.get("http2", False),
+                network_backend=backend,
+            )
+
+
 async def _get_probe_http_client():
     global _probe_http_client
     if _probe_http_client is not None:
         return _probe_http_client
-    if _httpx is None:
+    if _httpx is None or _httpcore is None:
         return None
+    transport = _SafeAsyncHTTPTransport(verify=True)
     _probe_http_client = _httpx.AsyncClient(
+        transport=transport,
         timeout=_IG_HTTP_TIMEOUT,
-        follow_redirects=True,
-        max_redirects=3,
+        follow_redirects=False,
+        trust_env=False,
         headers={"User-Agent": _IG_USER_AGENT},
     )
     return _probe_http_client
@@ -574,12 +851,9 @@ async def _media_is_video(client, media_url: str) -> bool:
 
 @contextlib.asynccontextmanager
 async def _probe_stream(client, url: str, *, headers: dict):
-    """Follow at most three redirects, closing each body without downloading it."""
+    """Follow at most three redirects, enforcing SSRF checks on every hop."""
     for redirects in range(4):
-        parsed = urllib.parse.urlsplit(url)
-        if (parsed.scheme not in ("http", "https") or not parsed.hostname
-                or parsed.username is not None or parsed.password is not None):
-            raise ValueError("Invalid probe destination")
+        _validate_probe_url(url)
         async with client.stream("GET", url, headers=headers, follow_redirects=False) as response:
             if response.status_code in (301, 302, 303, 307, 308) and response.headers.get("location"):
                 if redirects == 3:
@@ -2140,14 +2414,17 @@ async def _on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _post_shutdown(_application) -> None:
-    """Close httpx and run a SQLite WAL checkpoint on shutdown."""
-    global _probe_http_client
+    """Close httpx, DNS executor, and run a SQLite WAL checkpoint on shutdown."""
+    global _probe_http_client, _DNS_EXECUTOR
     if _probe_http_client is not None:
+        client, _probe_http_client = _probe_http_client, None
         try:
-            await _probe_http_client.aclose()
+            await client.aclose()
         except Exception as e:  # noqa: BLE001
             logger.warning("Error closing httpx client (%s)", type(e).__name__)
-        _probe_http_client = None
+    if _DNS_EXECUTOR is not None:
+        executor, _DNS_EXECUTOR = _DNS_EXECUTOR, None
+        executor.shutdown(wait=False, cancel_futures=True)
     if not STATS_DISABLED:
         try:
             await asyncio.to_thread(_wal_checkpoint_sync)
