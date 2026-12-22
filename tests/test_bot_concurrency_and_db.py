@@ -330,7 +330,7 @@ def test_concurrent_admin_clicks_after_get_chat_member_execute_only_one_edit(mon
 def test_retry_last_click_at_recorded_after_edit_and_unauth_flood_is_bounded(monkeypatch):
     update, context, _, token, cb_upd, _ = _prepare_x_retry()
     clock = [100.0]
-    monkeypatch.setattr(bot.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(bot, "_monotonic", lambda: clock[0])
     # Ensure initial click passes throttle (last_click_at starts at 0.0).
 
     async def slow_edit(**kwargs):
@@ -352,7 +352,7 @@ def test_retry_last_click_at_recorded_after_edit_and_unauth_flood_is_bounded(mon
 
 def test_fallback_ttl_dict_and_sqlite_delete_token_enforce_24h_ttl(monkeypatch):
     clock = [1000.0]
-    monkeypatch.setattr(bot.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(bot, "_monotonic", lambda: clock[0])
     d = bot._FallbackTTLDict(maxsize=2, ttl=86400)
     d[(-1, 1)] = 10
     d[(-1, 2)] = 20
@@ -400,7 +400,7 @@ def test_concurrent_delete_message_not_found_does_not_claim_missing_admin_rights
 
 def test_circuit_breaker_half_open_exclusive_ownership_cache_bypass_and_reopen(monkeypatch):
     clock = [1000.0]
-    monkeypatch.setattr(bot.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(bot, "_monotonic", lambda: clock[0])
     health = bot._IG_HEALTH
     proxy = "proxy.example"
 
@@ -472,7 +472,7 @@ def test_circuit_breaker_half_open_exclusive_ownership_cache_bypass_and_reopen(m
 
 def test_half_open_cancellation_releases_lock_and_stale_result_cannot_close_breaker(monkeypatch):
     clock = [2000.0]
-    monkeypatch.setattr(bot.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(bot, "_monotonic", lambda: clock[0])
     health = bot._IG_HEALTH
     proxy = "proxy.example"
 
@@ -512,7 +512,7 @@ def test_half_open_cancellation_releases_lock_and_stale_result_cannot_close_brea
 
 def test_all_breakers_open_fails_closed_without_storming_and_404_does_not_trip_breaker(monkeypatch):
     clock = [3000.0]
-    monkeypatch.setattr(bot.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(bot, "_monotonic", lambda: clock[0])
     monkeypatch.setattr(bot, "IG_VERIFY_EMBED", True)
     monkeypatch.setattr(bot, "TIKTOK_VERIFY_EMBED", True)
 
@@ -702,7 +702,7 @@ def test_max_active_updates_one_enforces_serial_processing_across_chats():
 
 def test_circuit_breaker_reverse_order_parallel_probes_preserve_newer_below_threshold_fail(monkeypatch):
     clock = [5000.0]
-    monkeypatch.setattr(bot.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(bot, "_monotonic", lambda: clock[0])
     health = bot._IG_HEALTH
     proxy = "proxy.example"
 
@@ -723,6 +723,43 @@ def test_circuit_breaker_reverse_order_parallel_probes_preserve_newer_below_thre
     clock[0] = 5020.0
     health.circuit_record_ok(proxy, start_ts=5020.0)
     assert health.circuit_get(proxy)["fails"] == []
+
+
+def test_circuit_breaker_counts_overlapping_parallel_503_failures_and_opens(monkeypatch):
+    clock = [6000.0]
+    monkeypatch.setattr(bot, "_monotonic", lambda: clock[0])
+    health = bot._IG_HEALTH
+    proxy = "proxy.example"
+
+    # 5 overlapping HTTP 503 probes all start at t=6000 and finish at t=6001..6005.
+    all_started = asyncio.Event()
+    release = asyncio.Event()
+    entered = 0
+
+    async def failing_handler(request):
+        nonlocal entered
+        entered += 1
+        if entered == 5:
+            all_started.set()
+        await release.wait()
+        clock[0] += 1.0
+        return httpx.Response(503)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(failing_handler)) as client:
+            monkeypatch.setattr(bot, "_probe_http_client", client)
+            tasks = [
+                asyncio.create_task(health.probe(proxy, f"/p/overlap{i}/"))
+                for i in range(5)
+            ]
+            await asyncio.wait_for(all_started.wait(), timeout=1.0)
+            release.set()
+            results = await asyncio.gather(*tasks)
+            assert all(passed is False for passed, _, _ in results)
+
+    _run(run())
+    assert health.event_counts_1h(proxy) == (0, 5)
+    assert health.circuit_get(proxy)["state"] == "open"
 
 
 def test_active_update_id_never_evicted_and_dropped_queue_overflow_allows_redelivery():
@@ -788,7 +825,7 @@ def test_active_update_id_never_evicted_and_dropped_queue_overflow_allows_redeli
 
 def test_fifo_concurrent_retry_callbacks_with_slow_query_answer_produce_one_edit(monkeypatch):
     clock = [7000.0]
-    monkeypatch.setattr(bot.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(bot, "_monotonic", lambda: clock[0])
     monkeypatch.setattr(bot, "_RETRY_MIN_INTERVAL_SECONDS", 1.0)
 
     update, context, _, token, cb1, q1 = _prepare_x_retry()
@@ -801,7 +838,7 @@ def test_fifo_concurrent_retry_callbacks_with_slow_query_answer_produce_one_edit
     async def slow_answer(text):
         # First query.answer() takes longer than _RETRY_MIN_INTERVAL_SECONDS!
         clock[0] += 2.0
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0)
 
     q1.answer = AsyncMock(side_effect=slow_answer)
     context.bot.edit_message_text = AsyncMock(return_value=SimpleNamespace(message_id=101))

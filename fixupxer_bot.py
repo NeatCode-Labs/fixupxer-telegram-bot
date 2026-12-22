@@ -176,6 +176,11 @@ def _parse_proxy_order(
 _DELETE_TOKEN_TTL_SECONDS = 24 * 60 * 60
 
 
+def _monotonic() -> float:
+    """Monotonic clock hook so tests can advance bot timers without freezing asyncio."""
+    return time.monotonic()
+
+
 class _FallbackTTLDict(collections.abc.MutableMapping):
     """Bounded in-memory TTL dict exposing plain values when cachetools is absent."""
 
@@ -185,13 +190,13 @@ class _FallbackTTLDict(collections.abc.MutableMapping):
         self._data: collections.OrderedDict = collections.OrderedDict()
 
     def _prune(self, now: float | None = None) -> None:
-        now = time.monotonic() if now is None else now
+        now = _monotonic() if now is None else now
         expired = [k for k, (_, exp) in self._data.items() if exp <= now]
         for k in expired:
             self._data.pop(k, None)
 
     def __getitem__(self, key):
-        now = time.monotonic()
+        now = _monotonic()
         entry = self._data.get(key)
         if entry is None:
             raise KeyError(key)
@@ -203,7 +208,7 @@ class _FallbackTTLDict(collections.abc.MutableMapping):
         return value
 
     def __setitem__(self, key, value) -> None:
-        now = time.monotonic()
+        now = _monotonic()
         self._prune(now)
         self._data[key] = (value, now + self.ttl)
         self._data.move_to_end(key)
@@ -1138,6 +1143,8 @@ class _ProxyHealthChecker:
                 "fails": [],
                 "probe_in_flight": False,
                 "last_transition_ts": 0.0,
+                "last_fail_start_ts": 0.0,
+                "last_ok_start_ts": 0.0,
             },
         )
 
@@ -1145,9 +1152,10 @@ class _ProxyHealthChecker:
         self, proxy: str, *, start_ts: float | None = None, is_half_open: bool = False,
     ) -> None:
         """Record a proxy failure; immediately re-open on half-open failure."""
-        now = time.monotonic()
+        now = _monotonic()
+        eff_start = now if start_ts is None else start_ts
         c = self.circuit_get(proxy)
-        if start_ts is not None and start_ts < c["last_transition_ts"]:
+        if start_ts is not None and start_ts < max(c["last_transition_ts"], c["last_ok_start_ts"]):
             return
         if is_half_open or c["state"] == "half_open":
             c["state"] = "open"
@@ -1155,6 +1163,7 @@ class _ProxyHealthChecker:
             c["fails"] = []
             c["probe_in_flight"] = False
             c["last_transition_ts"] = now
+            c["last_fail_start_ts"] = max(c["last_fail_start_ts"], eff_start)
             logger.warning(
                 "%s proxy %s circuit RE-OPENED (half-open probe failed)",
                 self._name, proxy,
@@ -1162,28 +1171,32 @@ class _ProxyHealthChecker:
             return
         c["fails"] = [t for t in c["fails"] if now - t <= _IG_CIRCUIT_FAIL_WINDOW]
         c["fails"].append(now)
-        c["last_transition_ts"] = now
+        c["last_fail_start_ts"] = max(c["last_fail_start_ts"], eff_start)
         if len(c["fails"]) >= _IG_CIRCUIT_FAIL_THRESHOLD and c["state"] != "open":
             c["state"] = "open"
             c["opened_ts"] = now
             c["fails"] = []
             c["probe_in_flight"] = False
+            c["last_transition_ts"] = now
             logger.warning(
                 "%s proxy %s circuit OPEN (>=5 fails in 60s)", self._name, proxy,
             )
 
     def circuit_record_ok(self, proxy: str, *, start_ts: float | None = None) -> None:
-        now = time.monotonic()
+        now = _monotonic()
+        eff_start = now if start_ts is None else start_ts
         c = self.circuit_get(proxy)
-        if start_ts is not None and start_ts < c["last_transition_ts"]:
+        if start_ts is not None and start_ts < max(c["last_transition_ts"], c["last_fail_start_ts"]):
             return
         if c["state"] != "closed":
             logger.info("%s proxy %s circuit CLOSED (recovered)", self._name, proxy)
+            c["last_transition_ts"] = eff_start
         c["state"] = "closed"
         c["opened_ts"] = 0.0
         c["fails"] = []
         c["probe_in_flight"] = False
-        c["last_transition_ts"] = now
+        c["last_ok_start_ts"] = max(c["last_ok_start_ts"], eff_start)
+        c["last_fail_start_ts"] = 0.0
 
     def circuit_should_skip(self, proxy: str) -> bool:
         """Read-only check whether the proxy is ineligible right now.
@@ -1200,14 +1213,14 @@ class _ProxyHealthChecker:
         # state == "open"
         if c["probe_in_flight"]:
             return True
-        return time.monotonic() - c["opened_ts"] < _IG_CIRCUIT_OPEN_SECONDS
+        return _monotonic() - c["opened_ts"] < _IG_CIRCUIT_OPEN_SECONDS
 
     def _try_begin_probe(self, proxy: str) -> tuple[bool, bool, float]:
         """Acquire probe eligibility and exclusive half-open ownership if due.
 
         Returns (allowed, is_half_open_owner, start_ts).
         """
-        now = time.monotonic()
+        now = _monotonic()
         c = self.circuit_get(proxy)
         state = c["state"]
         if state == "closed":
@@ -2393,7 +2406,7 @@ async def setproxy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             if state == "open":
                 remaining = max(
                     0,
-                    _IG_CIRCUIT_OPEN_SECONDS - int(time.monotonic() - c["opened_ts"]),
+                    _IG_CIRCUIT_OPEN_SECONDS - int(_monotonic() - c["opened_ts"]),
                 )
                 state = f"open({remaining}s)"
             return f"{proxy:<16}{state:<12}{ok}/{fail}"
@@ -2622,7 +2635,7 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if state.in_flight:
         await _answer_callback(query, "A proxy retry is already in progress.")
         return
-    pre_now = time.monotonic()
+    pre_now = _monotonic()
     if pre_now - state.last_click_at < _RETRY_MIN_INTERVAL_SECONDS:
         await _answer_callback(query, "Please wait before trying another proxy.")
         return
@@ -2638,7 +2651,7 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         except TelegramError:
             authorised = False
         if not authorised:
-            _record_retry_unauth_attempt(state.chat_id, user.id, time.monotonic())
+            _record_retry_unauth_attempt(state.chat_id, user.id, _monotonic())
     if not authorised:
         await _answer_callback(query, "Only the original poster or a chat admin can do that.")
         return
@@ -2656,7 +2669,7 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if state.in_flight:
         await _answer_callback(query, "A proxy retry is already in progress.")
         return
-    now = time.monotonic()
+    now = _monotonic()
     if now - state.last_click_at < _RETRY_MIN_INTERVAL_SECONDS:
         await _answer_callback(query, "Please wait before trying another proxy.")
         return
@@ -2687,30 +2700,30 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             reply_markup=_retry_markup(replace(state, fixed_url=new_fixed_url)),
         )
     except RetryAfter:
-        state.last_click_at = time.monotonic()
+        state.last_click_at = _monotonic()
         await _answer_callback(query, "Telegram is rate-limiting this retry; try again shortly.")
-        state.last_click_at = time.monotonic()
+        state.last_click_at = _monotonic()
         return
     except BadRequest as error:
         if not _is_message_not_modified(error):
-            state.last_click_at = time.monotonic()
+            state.last_click_at = _monotonic()
             await _answer_callback(query, "Telegram could not update this repost. Try again shortly.")
-            state.last_click_at = time.monotonic()
+            state.last_click_at = _monotonic()
             return
         # A previous ambiguous request may already have been accepted by
         # Telegram.  A later explicit click returning this no-op response is
         # confirmation of the same target, so advance once without retrying
         # the ambiguous request automatically.
     except TelegramError:
-        state.last_click_at = time.monotonic()
+        state.last_click_at = _monotonic()
         await _answer_callback(query, "Telegram could not update this repost. Try again shortly.")
-        state.last_click_at = time.monotonic()
+        state.last_click_at = _monotonic()
         return
     except Exception as error:  # noqa: BLE001 - transport mocks may raise other errors
-        state.last_click_at = time.monotonic()
+        state.last_click_at = _monotonic()
         logger.warning("Proxy retry edit failed (%s)", type(error).__name__)
         await _answer_callback(query, "Telegram could not update this repost. Try again shortly.")
-        state.last_click_at = time.monotonic()
+        state.last_click_at = _monotonic()
         return
     finally:
         state.in_flight = False
@@ -2718,14 +2731,14 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     # Advance only after Telegram confirmed the edit.  A failed or ambiguous
     # request therefore leaves the same target available for an explicit retry.
     state.fixed_url = new_fixed_url
-    state.last_click_at = time.monotonic()
+    state.last_click_at = _monotonic()
     if _retry_states.get(state.token) is state:
         _retry_states.move_to_end(state.token, last=True)
     await _answer_callback(query, "Reposted with another proxy.")
     # Refresh last_click_at after query.answer completes so a queued rapid
     # double-click released from the per-chat FIFO immediately after a slow
     # answer() still observes the throttle window.
-    state.last_click_at = time.monotonic()
+    state.last_click_at = _monotonic()
 
 
 async def process_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2939,10 +2952,11 @@ class _PerChatFairUpdateProcessor(BaseUpdateProcessor):
 
     PTB's BaseUpdateProcessor.process_update is @final and acquires its base
     semaphore before calling do_process_update. We configure the base class
-    with a larger outer queue capacity (default 256) and enforce the real
-    concurrency limit (16 active updates) inside do_process_update AFTER each
-    chat's FIFO turn is granted — so 16+ slow updates from chat A queue in
-    chat A's bounded deque and never starve chat B.
+    with a larger outer queue capacity (default 1024) and enforce the real
+    concurrency limit (16 active updates, configurable via
+    FIXUPXER_MAX_ACTIVE_UPDATES) inside do_process_update AFTER each chat's
+    FIFO turn is granted — so 16+ slow updates from chat A queue in chat A's
+    bounded deque and never starve chat B.
 
     Also deduplicates repeated Telegram update_ids in memory (LRU/TTL) so
     duplicate webhook redeliveries during a process lifetime do not double-repost.
