@@ -1500,7 +1500,7 @@ def _instagram_url_with_proxy(
         bust = int(time.time()) // 3600
         kept_pairs = [
             pair for pair in query.split("&")
-            if pair and pair.split("=", 1)[0].lower() != "fixupxer_v"
+            if pair and urllib.parse.unquote(pair.split("=", 1)[0]).lower() != "fixupxer_v"
         ]
         kept_pairs.append(f"fixupxer_v={bust}")
         query = "&".join(kept_pairs)

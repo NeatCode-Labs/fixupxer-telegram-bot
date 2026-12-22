@@ -238,6 +238,16 @@ def test_ig_cache_bust_single_param_before_fragment_and_noop_on_clean_proxy(monk
     assert rewritten == f"https://{proxy}/reel/ABC/?img_index=1&fixupxer_v=500#part"
     assert rewritten.count("fixupxer_v=") == 1
 
+    # Percent-encoded fixupxer%5Fv key must also be deduplicated (single fixupxer_v in parse_qsl)
+    import urllib.parse
+    rewritten_encoded = bot._instagram_url_with_proxy(
+        f"https://www.{proxy}/reel/ABC/?fixupxer%5Fv=111#part",
+        proxy,
+    )
+    assert rewritten_encoded == f"https://{proxy}/reel/ABC/?fixupxer_v=500#part"
+    qsl_keys = [k.lower() for k, _ in urllib.parse.parse_qsl(urllib.parse.urlparse(rewritten_encoded).query)]
+    assert qsl_keys == ["fixupxer_v"]
+
     # Already-clean canonical proxy URL must NOT be rewritten solely for cache busting
     clean_proxy_url = f"https://{proxy}/reel/ABC/"
     fixed, clean = _run(bot._convert_instagram_async(clean_proxy_url))

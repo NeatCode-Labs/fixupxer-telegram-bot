@@ -65,7 +65,7 @@ At the time of 0.3.2, unknown and functional parameters, such as `img_index` and
 | `/start` | Any chat (DM or group) | Anyone | Sends the welcome/introduction message. |
 | `/help` | Any chat | Anyone | Displays a concise help message summarizing features and usage. |
 | `/delete` *(reply)* | Reply to a bot repost | Original poster **or** group admins | Deletes that repost when ownership/admin checks and Telegram permissions permit. |
-| `/stats` | Private chat recommended | IDs listed in `FIXUPXER_ADMINS` | Shows usage statistics and rankings. |
+| `/stats` | Private chat only | IDs listed in `FIXUPXER_ADMINS` | Shows usage statistics and rankings. |
 | `/setproxy` | Private chat only | IDs listed in `FIXUPXER_ADMINS` | Override or auto-pick the active Instagram proxy; `status` shows per-proxy health for both Instagram and TikTok. |
 
 > **Tip:** Grant the bot the group access it needs to receive ordinary messages and the "Delete Messages" permission if you want it to remove originals after successful processing. Send admin commands privately to avoid displaying statistics or proxy settings to the whole group.
