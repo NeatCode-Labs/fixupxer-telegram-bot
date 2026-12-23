@@ -1,3 +1,4 @@
 # Optional webhook runtime; polling installations only need requirements.txt.
 -r requirements.txt
-python-telegram-bot[webhooks]>=22.0.0
+python-telegram-bot[webhooks]==22.7
+tornado==6.5.10
