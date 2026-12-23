@@ -1,8 +1,18 @@
-"""Facebook cleaner — synchronized with Android FacebookCleaner.kt (plus fb.watch)."""
+"""Facebook cleaner — synchronized with Android FacebookCleaner.kt (plus fb.watch and link-shim unwrap)."""
 from __future__ import annotations
+
+import unicodedata
+import urllib.parse
 
 from ..base import CleanerCategory, CleanerUtils
 from ._base import AggressiveCleaner
+from .google_search import _parse_http_url
+
+_SHIM_HOSTS = frozenset({"l.facebook.com", "lm.facebook.com"})
+_WARN_HOSTS = frozenset({
+    "facebook.com", "www.facebook.com", "m.facebook.com", "web.facebook.com",
+})
+_WARN_PATHS = frozenset({"/flx/warn", "/flx/warn/"})
 
 _TRACKING = frozenset({
     # Basic
@@ -67,8 +77,51 @@ _PRESERVE = frozenset({
 })
 
 
+def _extract_facebook_redirect(url: str) -> str | None:
+    """Strictly unwrap Facebook Link Shim (/l.php) and warning (/flx/warn) redirects."""
+    parsed = _parse_http_url(url)
+    if parsed is None:
+        return None
+    default_port = 80 if parsed.scheme.lower() == "http" else 443
+    if parsed.port not in (None, default_port):
+        return None
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = parsed.path or ""
+    is_shim = host in _SHIM_HOSTS and path == "/l.php"
+    is_warn = host in _WARN_HOSTS and path in _WARN_PATHS
+    if not (is_shim or is_warn):
+        return None
+    if not parsed.query:
+        return None
+    # Exact, case-sensitive first `u` parameter (mirrors Android OfflineRedirectCleaner).
+    raw_value: str | None = None
+    for pair in parsed.query.split("&"):
+        key, sep, value = pair.partition("=")
+        if key == "u":
+            raw_value = value if sep else ""
+            break
+    if not raw_value:
+        return None
+    try:
+        decoded = urllib.parse.unquote(raw_value, errors="strict")
+    except UnicodeDecodeError:
+        return None
+    if any(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in decoded):
+        return None
+    target = _parse_http_url(decoded)
+    target_host = (target.hostname or "").rstrip(".") if target is not None else ""
+    if target is None or not target_host or "." not in target_host:
+        return None
+    return decoded
+
+
 class _FacebookCleaner(AggressiveCleaner):
     def clean(self, url: str) -> str:
+        unwrapped = _extract_facebook_redirect(url)
+        if unwrapped is not None:
+            # Return immediately so Facebook parameter rules never strip params from
+            # the unwrapped external target; CleanerService.deep_clean runs pass 2.
+            return unwrapped
         if "?" not in url:
             return url
         preserve = self._preserve
@@ -86,7 +139,10 @@ class _FacebookCleaner(AggressiveCleaner):
 FacebookCleaner = _FacebookCleaner(
     id="facebook",
     category=CleanerCategory.SOCIAL_MEDIA,
-    domains=("facebook.com", "fb.com", "fb.watch", "m.facebook.com"),
+    domains=(
+        "facebook.com", "fb.com", "fb.watch", "m.facebook.com",
+        "l.facebook.com", "lm.facebook.com", "web.facebook.com",
+    ),
     tracking=_TRACKING,
     preserve=_PRESERVE,
 )

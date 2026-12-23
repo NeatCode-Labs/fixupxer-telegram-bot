@@ -31,7 +31,10 @@ _DOMAIN_HINTS: dict[str, tuple[str, ...]] = {
     ),
     "youtube": ("youtube.com", "m.youtube.com", "music.youtube.com",
                 "youtube-nocookie.com", "youtu.be"),
-    "facebook": ("facebook.com", "m.facebook.com", "fb.com", "fb.watch"),
+    "facebook": (
+        "facebook.com", "m.facebook.com", "web.facebook.com",
+        "l.facebook.com", "lm.facebook.com", "fb.com", "fb.watch",
+    ),
     "reddit": ("reddit.com", "old.reddit.com", "new.reddit.com", "redd.it"),
     "twitter": ("twitter.com", "x.com", X_EMBED_DEFAULT, *X_LEGACY_EMBED_DOMAINS),
     "instagram": (

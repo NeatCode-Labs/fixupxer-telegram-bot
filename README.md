@@ -6,6 +6,10 @@ A Telegram bot that removes known tracking parameters from URLs and converts X/T
   <img src="fixupxer_round.png" alt="FixupXer Bot Logo" width="150">
 </p>
 
+## Changes in 0.5.3 (2026-12-23)
+
+- **Strict offline Facebook redirect unwrapping:** `FacebookCleaner` now unwraps Facebook Link Shim (`l.facebook.com/l.php`, `lm.facebook.com/l.php`) and warning-interstitial (`facebook.com/flx/warn`, `www.facebook.com/flx/warn`, `m.facebook.com/flx/warn`, `web.facebook.com/flx/warn`, with or without trailing slash) redirects to their `u=` target entirely offline, then passes the unwrapped URL through `CleanerService.deep_clean` for destination-domain tracking removal (e.g. stripping nested `fbclid` while preserving non-Facebook functional parameters such as `s` and `variant`). Lookalike hosts, extra path segments, non-default ports, double-encoded targets, userinfo, control/whitespace characters, single-label hosts, and unsafe duplicate-key bypasses stay wrapped unchanged.
+
 ## Changes in 0.5.2 (2026-12-23)
 
 Embed-reliability, smart-retry, and circuit-breaker upgrade:
