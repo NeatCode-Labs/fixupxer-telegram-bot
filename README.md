@@ -1,6 +1,6 @@
 # <img src="fixupxer_round.png" alt="FixupXer Bot Logo" width="40" style="vertical-align: middle;"> FixupXer Telegram Bot
 
-A Telegram bot that removes known tracking parameters from URLs and converts X/Twitter, Instagram and TikTok links to third-party frontends for improved Telegram embeds. Facebook links are cleaned without changing their domain. The local cleaner engine includes platform-specific cleaners for Twitter, Instagram, Facebook, YouTube, TikTok, Reddit, LinkedIn, Amazon, Google Search, Substack, Pinterest, Snapchat, Discord, GitHub, Spotify, eBay, AliExpress and more, plus a generic UTM/click-id remover. Telegram delivery and optional proxy health checks require network access; the cleaning engine itself runs offline on the bot host.
+A Telegram bot that removes known tracking parameters from URLs and converts X/Twitter, Instagram and TikTok links to third-party frontends for improved Telegram embeds. Facebook links are cleaned without changing their domain. The local cleaner engine includes platform-specific cleaners for Twitter, Instagram, Facebook, YouTube, TikTok, Reddit, LinkedIn, Amazon, Google Search, Substack, Pinterest, Snapchat, Discord, GitHub, Spotify, eBay, AliExpress and more, plus a generic UTM/click-id remover. Telegram delivery and optional proxy health checks require network access; the cleaning engine itself runs offline on the bot host. Looking for the 100% offline, GPL-3.0-or-later Android app? Visit [fixupxer.com](https://fixupxer.com).
 
 <p align="center">
   <img src="fixupxer_round.png" alt="FixupXer Bot Logo" width="150">
@@ -435,6 +435,7 @@ These services are **not operated by NeatCode Labs** and may stop working at any
 **Created with ❤️ by [NeatCode Labs](https://neatcodelabs.com)**  
 Visit us for more useful tools and projects!
 
+[![FixupXer Android App](https://img.shields.io/badge/Android%20App-fixupxer.com-3b5bdb?style=for-the-badge)](https://fixupxer.com)
 [![Website](https://img.shields.io/badge/Website-neatcodelabs.com-blue?style=for-the-badge)](https://neatcodelabs.com)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20Us-ff5e5b?style=for-the-badge&logo=ko-fi)](https://ko-fi.com/neatcodelabs)
 
