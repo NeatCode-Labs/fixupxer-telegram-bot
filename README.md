@@ -6,6 +6,15 @@ A Telegram bot that removes known tracking parameters from URLs and converts X/T
   <img src="fixupxer_round.png" alt="FixupXer Bot Logo" width="150">
 </p>
 
+## Changes in 0.5.0 (2026-12-23)
+
+Security, concurrency, cleaner-parity, and maintainability release:
+
+- **SSRF and proxy safety:** connect-time IP pinning (`_SafeAsyncNetworkBackend`) with strict public-IP checks across IPv4/IPv6/NAT64, bounded redirect hops, finite proxy/origin allowlists, resource-identity matching for Instagram and TikTok permalinks, strict TikTok subdomain allowlist (`www.`, `m.`, `vm.`, `vt.`), and safe `(clean_original, None)` fallback.
+- **Webhook hardening:** fail-fast startup validation requiring `FIXUPXER_WEBHOOK_SECRET`, strict regex-safe webhook path validation (never using the bot token), HTTPS/port checks, and Docker support for both polling (`INSTALL_WEBHOOK=0`) and webhook (`INSTALL_WEBHOOK=1`) images pinned by multi-arch base digest and locked dependencies.
+- **Fair concurrency and persistence:** per-chat FIFO update scheduler (`_PerChatFairUpdateProcessor`) ahead of the active worker pool, in-memory `update_id` deduplication, pre-send retry state registration with atomic `in_flight` guard, 24-hour TTL alignment, monotonic circuit breakers with exclusive `half_open` probes and cache bypass, and serialized WAL SQLite writes with `0o600` permissions.
+- **Cleaner parity & fixes:** conservative `&`-to-`?` path guard (preserving `/wiki/AT&T`, `/H&M/shirt`), synchronized universal and platform cleaners with Android (Reddit permalinks, `fxtwitter.com`/`vxtwitter.com` post canonicalization, anchored Amazon storefront paths including `/-/<lang>/` and `/gp/aw/d/`, YouTube Music `si`/`is`), DM-only `/stats`, `/delete` warning cleanup, idempotent `IG_CACHE_BUST`, and modularized `bot_runtime/` package.
+
 ## Changes in 0.4.4 (2026-10-28)
 
 On first-party X/Twitter post permalinks shaped as `/{username}/status/{id}` or `/i/web/status/{id}`, including `/photo/{n}` and `/video/{n}` selectors, the bot now removes rotating query parameters and fragments. The existing functional query-parameter allowlist is retained. Search/profile and other special routes, plus proxy hosts, keep selective cleanup and preserve unknown parameters and fragments.
