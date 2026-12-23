@@ -320,6 +320,14 @@ def test_clean_with_preserved_protects_overlapping_general_key_including_after_r
         "https://amzn.to/dp/B08N5WRWNW?tag=x",
         "https://amzn.to/dp/B08N5WRWNW",
     ),
+    (
+        "https://music.amazon.com/gp/aw/d/B08N5WRWNW?tag=x&keep=1",
+        "https://music.amazon.com/gp/aw/d/B08N5WRWNW?keep=1",
+    ),
+    (
+        "https://smile.amazon.com/dp/B08N5WRWNW?tag=x",
+        "https://smile.amazon.com/dp/B08N5WRWNW",
+    ),
 ])
 def test_special_platform_routes_preserve_functional_components(url: str, expected: str) -> None:
     assert deep_clean(url) == expected

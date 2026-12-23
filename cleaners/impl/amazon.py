@@ -104,8 +104,21 @@ class _AmazonCleaner(UrlCleaner):
         return CleanerUtils.filter_query(url, decide)
 
     @staticmethod
+    def _is_storefront_host(url: str) -> bool:
+        host = CleanerUtils.extract_host(url)
+        if not host:
+            return False
+        return any(
+            host == domain
+            or host == f"www.{domain}"
+            or host == f"m.{domain}"
+            or host == f"smile.{domain}"
+            for domain in _STOREFRONT_DOMAINS
+        )
+
+    @staticmethod
     def _extract_asin(url: str) -> str | None:
-        if not CleanerUtils.host_matches(url, _STOREFRONT_DOMAINS):
+        if not _AmazonCleaner._is_storefront_host(url):
             return None
         try:
             path = urllib.parse.urlsplit(url).path
