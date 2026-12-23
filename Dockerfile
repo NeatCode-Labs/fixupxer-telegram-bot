@@ -17,6 +17,7 @@ RUN if [ "$INSTALL_WEBHOOK" = "1" ]; then \
     fi
 
 COPY fixupxer_bot.py ./
+COPY bot_runtime/ ./bot_runtime/
 COPY cleaners/ ./cleaners/
 
 # Persist SQLite DB across container restarts.
