@@ -297,7 +297,8 @@ def test_concurrent_admin_clicks_after_get_chat_member_execute_only_one_edit(mon
     bot._retry_states.clear()
     u2, c2, _, tok2, _, _ = _prepare_x_retry()
     both2 = asyncio.Event()
-    rel2 = asyncio.Event()
+    rel_a1 = asyncio.Event()
+    rel_a2 = asyncio.Event()
     cnt2 = 0
 
     async def barrier2(chat_id, user_id):
@@ -305,7 +306,10 @@ def test_concurrent_admin_clicks_after_get_chat_member_execute_only_one_edit(mon
         cnt2 += 1
         if cnt2 == 2:
             both2.set()
-        await rel2.wait()
+        if user_id == 301:
+            await rel_a1.wait()
+        else:
+            await rel_a2.wait()
         return SimpleNamespace(status="administrator")
 
     c2.bot.get_chat_member = AsyncMock(side_effect=barrier2)
@@ -317,8 +321,10 @@ def test_concurrent_admin_clicks_after_get_chat_member_execute_only_one_edit(mon
         t1 = asyncio.create_task(bot.retry_callback(a1, c2))
         t2 = asyncio.create_task(bot.retry_callback(a2, c2))
         await asyncio.wait_for(both2.wait(), timeout=1.0)
-        rel2.set()
-        await asyncio.gather(t1, t2)
+        rel_a1.set()
+        await t1
+        rel_a2.set()
+        await t2
 
     _run(run2())
     assert c2.bot.edit_message_text.await_count == 1

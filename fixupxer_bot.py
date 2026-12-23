@@ -1686,6 +1686,14 @@ async def _send_repost(
         raise RuntimeError("Unreachable retry state")
 
 
+async def _await_with_timeout(coro, timeout: float):
+    """Await ``coro`` within ``timeout`` without extra Task wrapping on Python 3.11+."""
+    if sys.version_info >= (3, 11):
+        async with asyncio.timeout(timeout):
+            return await coro
+    return await asyncio.wait_for(coro, timeout=timeout)
+
+
 async def _edit_repost(
     bot, *, chat_id: int, message_id: int, text: str, preview_url: str,
     reply_markup: InlineKeyboardMarkup | None,
@@ -1709,7 +1717,7 @@ async def _edit_repost(
                 rem = deadline - _monotonic()
                 if rem <= 0.0:
                     raise asyncio.TimeoutError("Retry edit deadline exceeded")
-                return await asyncio.wait_for(bot.edit_message_text(**kwargs), timeout=rem)
+                return await _await_with_timeout(bot.edit_message_text(**kwargs), rem)
             return await bot.edit_message_text(**kwargs)
         except RetryAfter as error:
             delay = error.retry_after
@@ -1729,7 +1737,7 @@ async def _answer_callback(query, text: str, *, deadline: float | None = None) -
     try:
         if deadline is not None:
             rem = max(0.01, deadline - _monotonic())
-            await asyncio.wait_for(query.answer(text), timeout=rem)
+            await _await_with_timeout(query.answer(text), rem)
         else:
             await query.answer(text)
     except (TelegramError, asyncio.TimeoutError):
@@ -1850,8 +1858,8 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     deadline=retry_deadline,
                 )
                 return
-            member = await asyncio.wait_for(
-                context.bot.get_chat_member(state.chat_id, user.id), timeout=auth_rem,
+            member = await _await_with_timeout(
+                context.bot.get_chat_member(state.chat_id, user.id), auth_rem,
             )
             authorised = member.status in ("administrator", "creator")
         except asyncio.TimeoutError:
