@@ -89,6 +89,22 @@ def _parse_str_csv(raw: str | None, default: tuple[str, ...]) -> list[str]:
     return out or list(default)
 
 
+def _parse_canary_paths(raw: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
+    """Parse relative URL paths for background canary probes safely."""
+    valid: list[str] = []
+    for token in _parse_str_csv(raw, default):
+        if (
+            token.startswith("/")
+            and not token.startswith("//")
+            and not _has_forbidden_config_chars(token)
+            and token not in valid
+        ):
+            valid.append(token)
+        else:
+            logger.warning("Ignored an invalid canary path configuration entry")
+    return tuple(valid) if valid else tuple(default)
+
+
 def _parse_proxy_order(
     raw: str | None,
     default: tuple[str, ...],

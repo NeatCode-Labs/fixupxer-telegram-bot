@@ -42,15 +42,22 @@ def isolate_bot(monkeypatch, tmp_path):
     monkeypatch.setattr(bot, "_SEND_INTERVAL_PRIVATE", 0)
     bot.user_message_map.clear()
     bot._retry_states.clear()
+    bot._selected_embed_ranks.clear()
     bot._retry_unauth_attempts.clear()
     bot._last_repost_at.clear()
     bot._chat_send_locks.clear()
     bot._CLEAN_CACHE.clear()
+    bot._IG_BG_CANARY_STATE.update({
+        "cycle": 0, "video_idx": 0, "video_inconclusive": 0,
+        "photo_idx": 0, "photo_inconclusive": 0,
+    })
+    bot._TT_BG_CANARY_STATE.update({"idx": 0, "inconclusive": 0})
     bot.cleaner_engine.DEFAULT_REGISTRY.configure_proxy_domains(
         instagram=bot.IG_PROXY_ORDER, tiktok=bot.TIKTOK_PROXY_ORDER,
     )
     for health in (bot._IG_HEALTH, bot._TT_HEALTH):
         health._url_health.clear()
+        health._probe_results.clear()
         health._neg_expires.clear()
         health._circuit.clear()
         health._events.clear()

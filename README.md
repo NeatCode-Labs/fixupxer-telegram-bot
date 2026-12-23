@@ -6,6 +6,16 @@ A Telegram bot that removes known tracking parameters from URLs and converts X/T
   <img src="fixupxer_round.png" alt="FixupXer Bot Logo" width="150">
 </p>
 
+## Changes in 0.5.2 (2026-12-23)
+
+Embed-reliability, smart-retry, and circuit-breaker upgrade:
+
+- **Structured `ProbeResult` & two-tier media quality ranking:** Probes now classify embeds into `verified_video`, `image_only`, `invalid_video` (e.g. a declared `og:video` serving `image/jpeg` or an untrusted video host), `origin_redirect`, `not_found`, `no_og`, `hard_fail`, and `skipped`. Video-expected paths (Instagram `/reel/`, `/reels/`, `/tv/`, `/share/reel/`; TikTok `/@x/video/`) prefer `verified_video`, keep clean `image_only` as a degraded fallback within an 8-second total selection budget (3.5-second per-candidate cap), and **never** select `invalid_video` (falling back to the clean original URL when only `invalid_video` or `origin_redirect` are available).
+- **Direct-media & `og:video` destination validation:** Direct `image/*`/`video/*` responses and `og:video` media targets now verify their final host against the allowed proxy/origin hosts and finite Instagram/TikTok media CDN allowlists (`cdninstagram.com`, `fbcdn.net`, `tiktokcdn*.com`, `tiktokv.com`, `muscdn.com`). Instagram carousel `?img_index=N` parameters are preserved in probe requests and cache keys while keeping resource-ID validation and circuit deduplication path-scoped.
+- **Smart `Try another proxy`:** Retries on Instagram and TikTok (when embed verification is enabled) skip open-circuit proxies, probe candidate alternatives under a concurrency semaphore (max 4) and a 5-second total click budget, enforce non-regression (`verified_video` never downgrades to `image_only` or `invalid_video`), preserve TikTok subdomain prefixes (`vm.`, `vt.`) while checking bare circuit keys, restore `Clean URL` when switching away from an initial clean-origin fallback, and leave the message untouched with `"No other working proxy is available right now."` when no working alternative exists.
+- **Two-threshold circuit breakers & rotating canaries:** User traffic opens a proxy's circuit after 5 distinct-path `hard_fail`s in 60 seconds (preventing repeated shares of one blocked post from tripping a healthy proxy); background probes independently open a dead proxy after 3 consecutive conclusive failing cycles across 120-second intervals, with an inconclusive-cycle guard (zero punishment when all proxies fail or return 404/no-OG) and automatic canary pool rotation (`canary_stale`). Instagram background probes alternate video and photo canaries (`FIXUPXER_IG_BG_VIDEO_PATHS` / `FIXUPXER_IG_BG_PHOTO_PATHS`).
+- **Diagnostics & preview UX:** `/setproxy status` now reports `Last 1h ok/deg/fail` (`origin_redirect`, `invalid_video`, and video-path `image_only` count as `deg`, never inflating `ok`); removed built-in proxies remain recognized as historical hosts so pasted old links migrate cleanly to the active roster; `LinkPreviewOptions.prefer_large_media=True` is set on X, Instagram, and TikTok reposts and retry edits.
+
 ## Changes in 0.5.1 (2026-12-23)
 
 - **Shared declarative rules catalog (`cleaners/data/rules-catalog.json`):** Universal tracking keys/prefixes, lightweight platform cleaners, `CleanerRegistry` domain hints, and built-in embed/legacy/retired proxy rosters are now loaded from the shared MIT-licensed catalog synchronized with the FixupXer Android repository (`cleaners/catalog.py`), verified by `tests/test_catalog_integrity.py`.
@@ -338,10 +348,13 @@ The bot's operational log messages omit raw URLs, message text, usernames and ex
 | `FIXUPXER_IG_PROXY_ORDER` | `toinstagram.com, adamlikes.men, instagram7.com` | Ordered Instagram proxy fallback list of validated bare hostnames. |
 | `FIXUPXER_TIKTOK_PROXY_ORDER` | `tnktok.com, tfxktok.com, tiktokez.com, kktiktok.com` | Ordered TikTok proxy fallback list (subdomain prefixes like `vm.` are preserved on rewrite). |
 | `FIXUPXER_TIKTOK_VERIFY_EMBED` | *(follows `FIXUPXER_IG_VERIFY_EMBED`)* | Set to `0` to skip the TikTok embed health-check. |
-| `FIXUPXER_TIKTOK_BG_PROBE_PATH` | `/@cwknix/video/7529264180000509202` | URL path used by the TikTok background probe. Must be a real public video; swap if it is deleted. |
-| `FIXUPXER_IG_HEALTH_TTL_SECONDS` | `600` | How long an embed-health probe result is cached. |
+| `FIXUPXER_TIKTOK_BG_PROBE_PATH` | `/@cwknix/video/7529264180000509202` | Primary URL path used by the TikTok background probe when `FIXUPXER_TIKTOK_BG_PROBE_PATHS` is unset. |
+| `FIXUPXER_TIKTOK_BG_PROBE_PATHS` | `FIXUPXER_TIKTOK_BG_PROBE_PATH, /@tiktok/video/7106594312292453675` | Comma-separated pool of public TikTok video canary paths rotated after 3 consecutive inconclusive cycles. |
+| `FIXUPXER_IG_HEALTH_TTL_SECONDS` | `600` | How long a usable embed-health probe result is cached (`origin_redirect`, `invalid_video`, and failures expire after 60 s). |
 | `FIXUPXER_IG_PROBE_INTERVAL_SECONDS` | `120` | Background probe interval; set to `0` to disable. |
-| `FIXUPXER_IG_BG_PROBE_PATH` | `/p/DXKIQo0CPjX/` | URL path used by the background probe. Must be a real public post that every configured proxy can serve; swap if the default post is deleted. |
+| `FIXUPXER_IG_BG_PROBE_PATH` | `/p/DXKIQo0CPjX/` | Primary photo URL path used by the Instagram background probe when `FIXUPXER_IG_BG_PHOTO_PATHS` is unset. |
+| `FIXUPXER_IG_BG_PHOTO_PATHS` | `FIXUPXER_IG_BG_PROBE_PATH` | Comma-separated pool of public Instagram photo canary paths for background probes. |
+| `FIXUPXER_IG_BG_VIDEO_PATHS` | `/reel/DdZXEJWILU-/, /reel/DbDJSfYqFSP/` | Comma-separated pool of public Instagram Reel canary paths alternated with photo canaries. |
 | `FIXUPXER_IG_VERIFY_EMBED` | `1` | Set to `0` to skip the embed health-check (also auto-disabled if `httpx`/`cachetools` are missing). |
 | `FIXUPXER_IG_CACHE_BUST` | `0` | Append a single `fixupxer_v=` query param (before any `#fragment`) to rewritten Instagram proxy URLs to bypass Telegram's link preview cache. |
 
@@ -351,10 +364,12 @@ The bot's operational log messages omit raw URLs, message text, usernames and ex
 
 Configured aliases receive their platform's cleaning rules as well as frontend conversion. Choose a service that supports the expected platform URL paths. `facebookez.com` and `kkinstagram.com`, including their subdomains, are retired and cannot be re-enabled through these settings. A valid hostname or a successful embed probe is not a privacy or security endorsement of the service.
 
-Restart after changing the environment. `/setproxy <domain>` selects a configured Instagram frontend, `/setproxy auto` restores automatic selection, and `/setproxy status` displays Instagram and TikTok probe status. This command does not add a new domain to a roster.
+Restart after changing the environment. `/setproxy <domain>` selects a configured Instagram frontend, `/setproxy auto` restores automatic selection, and `/setproxy status` displays Instagram and TikTok probe status (`Last 1h ok/deg/fail` plus open-circuit cooldowns). This command does not add a new domain to a roster.
 
-Each probe has a six-second total budget across its redirects, HTML read and
-optional video-header check. HTML reads stop at 64 KiB; image/video bodies and
+Each standalone probe has a six-second total budget across its redirects, HTML read and
+optional video-header check; multi-proxy conversion caps each candidate at 3.5 seconds within
+an 8-second total budget, and **Try another proxy** enforces a 5-second total click budget
+(including permission checks, concurrency semaphore wait, candidate probes, and edit). HTML reads stop at 64 KiB; image/video bodies and
 redirect response bodies are not downloaded. Compressed HTML that ignores the
 identity-encoding request is rejected rather than decompressed without a bound.
 Outbound probes pin validated public IP addresses at TCP connect time and block

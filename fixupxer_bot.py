@@ -45,8 +45,11 @@ from bot_runtime import network as _network
 from bot_runtime import storage as _storage
 from bot_runtime.config import (
     _ALLOWED_TIKTOK_PREFIXES,
+    _IG_ORIGIN_HOSTS,
     _TIKTOK_LEGACY_PROXIES,
+    _TIKTOK_ORIGIN_HOSTS,
     _TIKTOK_PROXY_DOMAINS,
+    _parse_canary_paths,
     _parse_int_csv,
     _parse_proxy_order,
     _parse_str_csv,
@@ -63,17 +66,31 @@ from bot_runtime.formatting import (
     _trim_url_trail,
     escape_markdown,
 )
+from bot_runtime.health import (
+    EMBED_RANK_IMAGE_DEGRADED,
+    EMBED_RANK_ORIGIN_REDIRECT,
+    EMBED_RANK_UNKNOWN,
+    ProbeKind,
+    ProbeResult,
+)
+from bot_runtime.network import (
+    _has_degraded_video_marker as _has_degraded_video_marker,
+)
 from bot_runtime.network import (
     _has_og_media as _has_og_media,
 )
 from bot_runtime.network import (
     _is_allowed_proxy_host,
     _is_valid_html_destination,
+    _is_video_expected_path,
     _url_hostname,
     _validate_probe_url,
 )
 from bot_runtime.network import (
     _is_public_ip as _is_public_ip,
+)
+from bot_runtime.network import (
+    _is_valid_media_destination as _is_valid_media_destination,
 )
 from bot_runtime.network import (
     _og_video_url as _og_video_url,
@@ -191,14 +208,28 @@ if IG_VERIFY_EMBED and _cachetools is None:
 _IG_HTTP_TIMEOUT: float = 3.0
 # One budget for redirects, streamed HTML and any follow-up video validation.
 _IG_PROBE_TOTAL_TIMEOUT: float = 6.0
+# Per-candidate cap inside multi-proxy selection so one slow host cannot exhaust the budget.
+_IG_CANDIDATE_PROBE_TIMEOUT: float = 3.5
+_CONVERSION_PROBE_BUDGET: float = 8.0
+_RETRY_PROBE_BUDGET: float = 5.0
+_RETRY_PROBE_MAX_CONCURRENCY: int = 4
 _IG_USER_AGENT: str = "TelegramBot (like TwitterBot)"
 _IG_MAX_BYTES: int = 65536
-_IG_BG_PROBE_PATH: str = os.environ.get(
-    "FIXUPXER_IG_BG_PROBE_PATH", "/p/DXKIQo0CPjX/",
+_IG_BG_PROBE_PATH: str = _parse_canary_paths(
+    os.environ.get("FIXUPXER_IG_BG_PROBE_PATH"), ("/p/DXKIQo0CPjX/",),
+)[0]
+_IG_BG_PHOTO_PATHS: tuple[str, ...] = _parse_canary_paths(
+    os.environ.get("FIXUPXER_IG_BG_PHOTO_PATHS"), (_IG_BG_PROBE_PATH,),
+)
+_IG_BG_VIDEO_PATHS: tuple[str, ...] = _parse_canary_paths(
+    os.environ.get("FIXUPXER_IG_BG_VIDEO_PATHS"),
+    ("/reel/DdZXEJWILU-/", "/reel/DbDJSfYqFSP/"),
 )
 _IG_CIRCUIT_OPEN_SECONDS: int = 300
 _IG_CIRCUIT_FAIL_THRESHOLD: int = 5
 _IG_CIRCUIT_FAIL_WINDOW: int = 60
+_IG_BG_CIRCUIT_FAIL_THRESHOLD: int = 3
+_BG_CANARY_STALE_THRESHOLD: int = 3
 
 # Supported platforms enumeration
 PLATFORM_X = "x"
@@ -219,9 +250,25 @@ TIKTOK_VERIFY_EMBED: bool = os.environ.get(
 ) == "1"
 if TIKTOK_VERIFY_EMBED and (_httpx is None or _httpcore is None or _cachetools is None):
     TIKTOK_VERIFY_EMBED = False
-_TT_BG_PROBE_PATH: str = os.environ.get(
-    "FIXUPXER_TIKTOK_BG_PROBE_PATH", "/@cwknix/video/7529264180000509202",
+_TT_BG_PROBE_PATH: str = _parse_canary_paths(
+    os.environ.get("FIXUPXER_TIKTOK_BG_PROBE_PATH"),
+    ("/@cwknix/video/7529264180000509202",),
+)[0]
+_TT_BG_PROBE_PATHS: tuple[str, ...] = _parse_canary_paths(
+    os.environ.get("FIXUPXER_TIKTOK_BG_PROBE_PATHS"),
+    (_TT_BG_PROBE_PATH, "/@tiktok/video/7106594312292453675"),
 )
+_IG_BG_CANARY_STATE: dict[str, int] = {
+    "cycle": 0,
+    "video_idx": 0,
+    "video_inconclusive": 0,
+    "photo_idx": 0,
+    "photo_inconclusive": 0,
+}
+_TT_BG_CANARY_STATE: dict[str, int] = {
+    "idx": 0,
+    "inconclusive": 0,
+}
 
 # ------------------------ DATABASE LAYER -----------------------------
 
@@ -322,7 +369,10 @@ _probe_http_client: "object | None" = None
 
 def _log_evt(evt: str, **fields) -> None:
     """Operational events deliberately omit link paths, URLs and user data."""
-    allowed = {"proxy", "tried", "override", "served_by_proxy", "error_type"}
+    allowed = {
+        "proxy", "tried", "override", "served_by_proxy", "error_type",
+        "kind", "reason", "pool",
+    }
     safe = {key: value for key, value in fields.items() if key in allowed}
     logger.info("%s", json.dumps({"evt": evt, **safe}, default=str))
 
@@ -345,8 +395,14 @@ async def _get_probe_http_client():
     return _probe_http_client
 
 
-async def _media_is_video(client, media_url: str) -> bool:
-    """GET the declared video URL and verify it really serves ``video/*``."""
+async def _media_is_video(
+    client,
+    media_url: str,
+    *,
+    platform_name: str | None = None,
+    proxy: str | None = None,
+) -> bool:
+    """GET the declared video URL and verify it serves ``video/*`` from a trusted host."""
     try:
         async with _probe_stream(
             client, media_url, headers={"Range": "bytes=0-1023"},
@@ -354,7 +410,11 @@ async def _media_is_video(client, media_url: str) -> bool:
             if response.status_code not in (200, 206):
                 return False
             ct = response.headers.get("content-type", "").lower()
-            return ct.startswith("video/")
+            if not ct.startswith("video/"):
+                return False
+            if platform_name is not None and proxy is not None:
+                return _is_valid_media_destination(platform_name, proxy, str(response.url))
+            return True
     except Exception:  # noqa: BLE001 - any failure = endpoint can't serve video
         return False
 
@@ -412,6 +472,175 @@ async def _tt_probe_fresh(
     proxy: str, path: str, host: str | None = None,
 ) -> tuple[bool, str | None, str | None]:
     return await _TT_HEALTH.probe(proxy, path, host=host, bypass_cache=True)
+
+
+_DEFAULT_IG_PROBE = _ig_probe
+_DEFAULT_TT_PROBE = _tt_probe
+_IMG_INDEX_VALUE_RE = re.compile(r"^[0-9]{1,4}$")
+_retry_probe_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_retry_probe_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _retry_probe_semaphores.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_RETRY_PROBE_MAX_CONCURRENCY)
+        _retry_probe_semaphores[loop] = sem
+    return sem
+
+
+def _extract_probe_target(parsed: urllib.parse.ParseResult, platform_name: str) -> str:
+    """Build probe path, preserving positive integer img_index for Instagram carousels."""
+    path = parsed.path or "/"
+    if platform_name == "ig" and parsed.query:
+        for pair in parsed.query.split("&"):
+            if "=" not in pair:
+                continue
+            key, val = pair.split("=", 1)
+            if (
+                key == "img_index"
+                and _IMG_INDEX_VALUE_RE.fullmatch(val)
+                and int(val) >= 1
+            ):
+                return f"{path}?img_index={val}"
+    return path
+
+
+def _coerce_probe_result(
+    raw: ProbeResult | tuple[bool, str | None, str | None],
+    platform_name: str,
+    proxy: str,
+    host: str,
+    path: str,
+) -> ProbeResult:
+    """Convert a legacy 3-tuple probe return (e.g. from unit test mocks) into ProbeResult."""
+    if isinstance(raw, ProbeResult):
+        return raw
+    passed, og_url, final_url = raw
+    if not passed:
+        return ProbeResult(ProbeKind.HARD_FAIL, "legacy_false", None, final_url)
+    if final_url and not _is_valid_html_destination(platform_name, proxy, host, path, final_url):
+        return ProbeResult(ProbeKind.HARD_FAIL, "rejected_dest", None, final_url)
+    served_by_proxy = True
+    if final_url:
+        served_by_proxy = _is_allowed_proxy_host(platform_name, proxy, _url_hostname(final_url))
+    if not served_by_proxy:
+        return ProbeResult(
+            kind=ProbeKind.ORIGIN_REDIRECT,
+            reason="origin_redirect",
+            media_url=og_url,
+            final_url=final_url,
+            served_by_proxy=False,
+        )
+    kind = (
+        ProbeKind.VERIFIED_VIDEO
+        if _is_video_expected_path(platform_name, path)
+        else ProbeKind.IMAGE_ONLY
+    )
+    return ProbeResult(
+        kind=kind,
+        reason="legacy_true",
+        media_url=og_url,
+        final_url=final_url,
+        served_by_proxy=True,
+    )
+
+
+async def _probe_candidate(
+    platform_name: str,
+    proxy: str,
+    probe_path: str,
+    host: str,
+    *,
+    timeout: float,
+) -> ProbeResult:
+    """Run one candidate probe, honoring monkeypatched _ig_probe/_tt_probe in tests."""
+    if platform_name == "ig":
+        if _ig_probe is not _DEFAULT_IG_PROBE:
+            raw = await asyncio.wait_for(_ig_probe(proxy, probe_path), timeout=timeout)
+            return _coerce_probe_result(raw, "ig", proxy, host, probe_path)
+        return await _IG_HEALTH.probe_detailed(proxy, probe_path, host=host, timeout=timeout)
+    if _tt_probe is not _DEFAULT_TT_PROBE:
+        raw = await asyncio.wait_for(_tt_probe(proxy, probe_path, host=host), timeout=timeout)
+        return _coerce_probe_result(raw, "tiktok", proxy, host, probe_path)
+    return await _TT_HEALTH.probe_detailed(proxy, probe_path, host=host, timeout=timeout)
+
+
+async def _select_best_proxy_candidate(
+    platform_name: str,
+    candidates: list[tuple[str, str]],
+    probe_path: str,
+    *,
+    budget: float,
+    min_rank: int = EMBED_RANK_IMAGE_DEGRADED,
+) -> tuple[
+    tuple[str, str, ProbeResult] | None,
+    tuple[str, ProbeResult] | None,
+    str | None,
+]:
+    """Select the highest-quality working proxy within a bounded total time budget.
+
+    Returns ``(chosen, fallback_origin, last_error)`` where:
+    - ``chosen`` is ``(proxy, host, ProbeResult)`` with ``embed_rank >= min_rank``
+      (never ``invalid_video`` or ``origin_redirect``), preferring ``verified_video``
+      on video-expected paths and degraded-marker pages;
+    - ``fallback_origin`` is ``(proxy, ProbeResult)`` when at least one candidate
+      returned ``origin_redirect`` or ``invalid_video`` (signals clean-original fallback);
+    - ``last_error`` is the last exception type name encountered, if any.
+    """
+    video_expected = _is_video_expected_path(platform_name, probe_path)
+    deadline = _monotonic() + budget
+    candidate_sla = min(_IG_CANDIDATE_PROBE_TIMEOUT, _IG_PROBE_TOTAL_TIMEOUT)
+    best_degraded: tuple[str, str, ProbeResult] | None = None
+    fallback_origin: tuple[str, ProbeResult] | None = None
+    last_error: str | None = None
+
+    for proxy, host in candidates:
+        remaining = deadline - _monotonic()
+        if remaining <= 0.0:
+            break
+        try:
+            coro = _probe_candidate(
+                platform_name, proxy, probe_path, host, timeout=candidate_sla,
+            )
+            if remaining < candidate_sla:
+                # Outer budget stop cancels _probe_core without penalizing the proxy's circuit.
+                res = await asyncio.wait_for(coro, timeout=remaining)
+            else:
+                res = await coro
+        except asyncio.TimeoutError:
+            last_error = "TimeoutError"
+            if deadline - _monotonic() <= 0.0:
+                break
+            continue
+        except Exception as e:  # noqa: BLE001
+            last_error = type(e).__name__
+            logger.warning("%s proxy %s probe failed (%s)", platform_name.upper(), proxy, last_error)
+            continue
+
+        if res.kind == ProbeKind.VERIFIED_VIDEO and res.served_by_proxy:
+            if res.embed_rank >= min_rank:
+                return (proxy, host, res), fallback_origin, last_error
+            continue
+
+        if res.kind == ProbeKind.IMAGE_ONLY and res.served_by_proxy:
+            if res.embed_rank < min_rank:
+                continue
+            if not video_expected and not res.degraded_marker:
+                return (proxy, host, res), fallback_origin, last_error
+            if best_degraded is None or res.embed_rank > best_degraded[2].embed_rank:
+                best_degraded = (proxy, host, res)
+            continue
+
+        if (
+            res.kind in (ProbeKind.ORIGIN_REDIRECT, ProbeKind.INVALID_VIDEO)
+            and fallback_origin is None
+        ):
+            fallback_origin = (proxy, res)
+
+    return best_degraded, fallback_origin, last_error
 
 
 def _instagram_url_with_proxy(
@@ -510,7 +739,6 @@ async def _convert_instagram_async(url: str) -> tuple[str | None, str]:
     clean_original = _clean_query(url)
     parsed = urllib.parse.urlparse(clean_original)
     domain = (parsed.hostname or "").lower()
-    path = parsed.path or "/"
 
     def _strip_ig_subdomain(host: str) -> str:
         return host[4:] if host.startswith("www.") else host
@@ -530,7 +758,7 @@ async def _convert_instagram_async(url: str) -> tuple[str | None, str]:
         canonical = _instagram_url_with_proxy(clean_original, matched_proxy)
         return canonical, None
 
-    if any(bare_host == p or bare_host.endswith("." + p) for p in _HISTORICAL_IG_HOSTS):
+    if any(bare_host == p or bare_host.endswith("." + p) for p in _runtime_historical_ig_hosts()):
         clean_original = urllib.parse.urlunparse((
             parsed.scheme or "https",
             "www.instagram.com",
@@ -541,8 +769,8 @@ async def _convert_instagram_async(url: str) -> tuple[str | None, str]:
         ))
         parsed = urllib.parse.urlparse(clean_original)
         domain = (parsed.hostname or "").lower()
-        path = parsed.path or "/"
 
+    probe_target = _extract_probe_target(parsed, "ig")
     override = _ig_proxy_override
 
     if override is not None:
@@ -565,46 +793,39 @@ async def _convert_instagram_async(url: str) -> tuple[str | None, str]:
         )
         return None, clean_original
 
-    last_error: str | None = None
-    redirect_fallback: tuple[str, str, str | None] | None = None
-    for proxy in candidates:
-        try:
-            passed, og_url, final_url = await _ig_probe(proxy, path)
-            if not passed:
-                continue
-            if final_url and not _is_valid_html_destination("ig", proxy, proxy, path, final_url):
-                continue
-            served_by_proxy = True
-            if final_url:
-                served_by_proxy = _is_allowed_proxy_host("ig", proxy, _url_hostname(final_url))
-            if served_by_proxy:
-                fixed = _instagram_url_with_proxy(clean_original, proxy)
-                _log_evt(
-                    "ig_convert",
-                    proxy=proxy,
-                    og=og_url,
-                    url=clean_original,
-                    fixed=fixed,
-                    served_by_proxy=True,
-                )
-                return fixed, clean_original
-            if final_url and redirect_fallback is None:
-                redirect_fallback = (clean_original, proxy, og_url)
-        except Exception as e:  # noqa: BLE001
-            last_error = type(e).__name__
-            logger.warning("IG proxy %s probe failed (%s)", proxy, last_error)
-
-    if redirect_fallback is not None:
-        fixed, proxy, og_url = redirect_fallback
+    chosen, fallback_origin, last_error = await _select_best_proxy_candidate(
+        "ig",
+        [(p, _retry_target_key(PLATFORM_INSTAGRAM, p)) for p in candidates],
+        probe_target,
+        budget=_CONVERSION_PROBE_BUDGET,
+        min_rank=EMBED_RANK_IMAGE_DEGRADED,
+    )
+    if chosen is not None:
+        proxy, _host, res = chosen
+        fixed = _instagram_url_with_proxy(clean_original, proxy)
+        _remember_selected_embed_rank(PLATFORM_INSTAGRAM, fixed, res.embed_rank)
         _log_evt(
             "ig_convert",
             proxy=proxy,
-            og=og_url,
-            url=clean_original,
-            fixed=fixed,
+            kind=res.kind,
+            reason=res.reason,
+            served_by_proxy=True,
+        )
+        return fixed, clean_original
+
+    if fallback_origin is not None:
+        proxy, res = fallback_origin
+        _remember_selected_embed_rank(
+            PLATFORM_INSTAGRAM, clean_original, EMBED_RANK_ORIGIN_REDIRECT,
+        )
+        _log_evt(
+            "ig_convert",
+            proxy=proxy,
+            kind=res.kind,
+            reason=res.reason,
             served_by_proxy=False,
         )
-        return fixed, None
+        return clean_original, None
 
     _log_evt(
         "ig_all_fail",
@@ -628,12 +849,13 @@ async def _convert_tiktok_async(url: str) -> tuple[str | None, str]:
     domain = (parsed.hostname or "").lower()
     path = parsed.path or "/"
 
-    known_proxies = tuple(TIKTOK_PROXY_ORDER) + _TIKTOK_PROXY_DOMAINS
-    if any(domain == p or domain.endswith("." + p) for p in known_proxies):
+    active_proxies = tuple(TIKTOK_PROXY_ORDER)
+    if any(domain == p or domain.endswith("." + p) for p in active_proxies):
         return cleaned_url, None
 
+    removed_proxies = tuple(p for p in _TIKTOK_PROXY_DOMAINS if p not in TIKTOK_PROXY_ORDER)
     source = next(
-        (h for h in ("tiktok.com",) + _TIKTOK_LEGACY_PROXIES
+        (h for h in ("tiktok.com",) + _TIKTOK_LEGACY_PROXIES + removed_proxies
          if domain == h or domain.endswith("." + h)),
         None,
     )
@@ -672,47 +894,39 @@ async def _convert_tiktok_async(url: str) -> tuple[str | None, str]:
         )
         return None, cleaned_url
 
-    last_error: str | None = None
-    redirect_fallback: tuple[str, str, str | None] | None = None
-    for proxy in candidates:
-        host = prefix + proxy
-        try:
-            passed, og_url, final_url = await _tt_probe(proxy, path, host=host)
-            if not passed:
-                continue
-            if final_url and not _is_valid_html_destination("tiktok", proxy, host, path, final_url):
-                continue
-            served_by_proxy = True
-            if final_url:
-                served_by_proxy = _is_allowed_proxy_host("tiktok", proxy, _url_hostname(final_url))
-            if served_by_proxy:
-                fixed = _swap_host(host)
-                _log_evt(
-                    "tiktok_convert",
-                    proxy=proxy,
-                    og=og_url,
-                    url=cleaned_url,
-                    fixed=fixed,
-                    served_by_proxy=True,
-                )
-                return fixed, cleaned_url
-            if final_url and redirect_fallback is None:
-                redirect_fallback = (cleaned_url, proxy, og_url)
-        except Exception as e:  # noqa: BLE001
-            last_error = type(e).__name__
-            logger.warning("TikTok proxy %s probe failed (%s)", proxy, last_error)
-
-    if redirect_fallback is not None:
-        fixed, proxy, og_url = redirect_fallback
+    chosen, fallback_origin, last_error = await _select_best_proxy_candidate(
+        "tiktok",
+        [(p, prefix + p) for p in candidates],
+        path,
+        budget=_CONVERSION_PROBE_BUDGET,
+        min_rank=EMBED_RANK_IMAGE_DEGRADED,
+    )
+    if chosen is not None:
+        proxy, host, res = chosen
+        fixed = _swap_host(host)
+        _remember_selected_embed_rank(PLATFORM_TIKTOK, fixed, res.embed_rank)
         _log_evt(
             "tiktok_convert",
             proxy=proxy,
-            og=og_url,
-            url=cleaned_url,
-            fixed=fixed,
+            kind=res.kind,
+            reason=res.reason,
+            served_by_proxy=True,
+        )
+        return fixed, cleaned_url
+
+    if fallback_origin is not None:
+        proxy, res = fallback_origin
+        _remember_selected_embed_rank(
+            PLATFORM_TIKTOK, cleaned_url, EMBED_RANK_ORIGIN_REDIRECT,
+        )
+        _log_evt(
+            "tiktok_convert",
+            proxy=proxy,
+            kind=res.kind,
+            reason=res.reason,
             served_by_proxy=False,
         )
-        return fixed, None
+        return cleaned_url, None
 
     _log_evt(
         "tiktok_all_fail",
@@ -748,11 +962,16 @@ class _RetryState:
     original_url: str
     user_text: str
     proxy_targets: tuple[str, ...]
+    embed_rank: int = EMBED_RANK_UNKNOWN
     last_click_at: float = 0.0
     in_flight: bool = False
 
 
 _retry_states: "collections.OrderedDict[str, _RetryState]" = collections.OrderedDict()
+_selected_embed_ranks: "collections.OrderedDict[tuple[str, str], tuple[int, float]]" = (
+    collections.OrderedDict()
+)
+_SELECTED_RANK_TTL_SECONDS = 30.0
 _RETRY_UNAUTH_WINDOW_SECONDS = 10.0
 _RETRY_UNAUTH_MAX_ATTEMPTS = 3
 _retry_unauth_attempts: "collections.OrderedDict[tuple[int, int], list[float]]" = (
@@ -795,6 +1014,60 @@ def _retry_proxy_targets(platform: str, fixed_url: str) -> tuple[str, ...]:
     return tuple(prefix + proxy for proxy in TIKTOK_PROXY_ORDER)
 
 
+def _bare_proxy_for_target(platform: str, target: str) -> str:
+    """Resolve the configured proxy key (used by circuit breakers) for a retry target host."""
+    norm = _retry_target_key(platform, target)
+    if platform == PLATFORM_INSTAGRAM:
+        for proxy in IG_PROXY_ORDER:
+            if _retry_target_key(platform, proxy) == norm:
+                return proxy
+        return norm
+    if platform == PLATFORM_TIKTOK:
+        for proxy in tuple(TIKTOK_PROXY_ORDER) + _TIKTOK_PROXY_DOMAINS:
+            p = proxy.lower().rstrip(".")
+            if norm == p or norm.endswith("." + p):
+                return p
+    return norm
+
+
+def _remember_selected_embed_rank(platform: str, fixed_url: str, rank: int) -> None:
+    key = (platform, fixed_url)
+    _selected_embed_ranks[key] = (rank, _monotonic())
+    _selected_embed_ranks.move_to_end(key)
+    while len(_selected_embed_ranks) > 256:
+        _selected_embed_ranks.popitem(last=False)
+
+
+def _initial_embed_rank_for_url(platform: str, fixed_url: str) -> int:
+    """Look up the authoritative cached probe rank (falling back to recent selection)."""
+    parsed = urllib.parse.urlparse(fixed_url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return EMBED_RANK_UNKNOWN
+    if platform == PLATFORM_INSTAGRAM:
+        if host in _IG_ORIGIN_HOSTS:
+            return EMBED_RANK_ORIGIN_REDIRECT
+        probe_target = _extract_probe_target(parsed, "ig")
+        for lookup_host in (host, f"www.{host}"):
+            cached = _IG_HEALTH._cache_get_result((lookup_host, probe_target))
+            if cached is not None:
+                return cached.embed_rank
+    elif platform == PLATFORM_TIKTOK:
+        if host in _TIKTOK_ORIGIN_HOSTS:
+            return EMBED_RANK_ORIGIN_REDIRECT
+        cached = _TT_HEALTH._cache_get_result((host, parsed.path or "/"))
+        if cached is not None:
+            return cached.embed_rank
+
+    recorded = _selected_embed_ranks.get((platform, fixed_url))
+    if recorded is not None:
+        rank, ts = recorded
+        if _monotonic() - ts <= _SELECTED_RANK_TTL_SECONDS:
+            return rank
+        _selected_embed_ranks.pop((platform, fixed_url), None)
+    return EMBED_RANK_UNKNOWN
+
+
 def _new_retry_state(
     *, chat_id: int, bot_message_id: int | None, owner_id: int, platform: str,
     username: str, fixed_url: str, clean_url: str | None, original_url: str,
@@ -818,6 +1091,7 @@ def _new_retry_state(
         original_url=original_url,
         user_text=user_text,
         proxy_targets=targets,
+        embed_rank=_initial_embed_rank_for_url(platform, fixed_url),
     )
 
 
@@ -929,8 +1203,16 @@ def _is_message_not_found(error: BadRequest) -> bool:
 
 # ------------------------ PLATFORM IDENTIFICATION --------------------
 
+def _runtime_historical_ig_hosts() -> tuple[str, ...]:
+    """Catalog historical IG hosts plus any built-in defaults disabled via config."""
+    return tuple(dict.fromkeys((
+        *_HISTORICAL_IG_HOSTS,
+        *(p for p in _DEFAULT_IG_PROXIES if p not in IG_PROXY_ORDER),
+    )))
+
+
 _X_HOSTS = ("x.com", "twitter.com", "fixupx.com", "fxtwitter.com", "vxtwitter.com")
-_INSTAGRAM_HOSTS = ("instagram.com",) + tuple(IG_PROXY_ORDER) + _HISTORICAL_IG_HOSTS
+_INSTAGRAM_HOSTS = ("instagram.com",) + tuple(IG_PROXY_ORDER) + _runtime_historical_ig_hosts()
 _FACEBOOK_HOSTS = ("facebook.com", "fb.com", "fb.watch")
 _TIKTOK_HOSTS = ("tiktok.com",) + tuple(TIKTOK_PROXY_ORDER) + _TIKTOK_PROXY_DOMAINS + _TIKTOK_LEGACY_PROXIES
 
@@ -1188,7 +1470,7 @@ async def setproxy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if sub == "status":
         def _status_row(hc: _ProxyHealthChecker, proxy: str) -> str:
             c = hc.circuit_get(proxy)
-            ok, fail = hc.event_counts_1h(proxy)
+            ok, deg, fail = hc.event_counts_detailed_1h(proxy)
             state = c["state"]
             if state == "open":
                 remaining = max(
@@ -1196,13 +1478,13 @@ async def setproxy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                     _IG_CIRCUIT_OPEN_SECONDS - int(_monotonic() - c["opened_ts"]),
                 )
                 state = f"open({remaining}s)"
-            return f"{proxy:<16}{state:<12}{ok}/{fail}"
+            return f"{proxy:<16}{state:<12}{ok}/{deg}/{fail}"
 
-        rows = ["Instagram       State       Last 1h ok/fail"]
+        rows = ["Instagram       State       Last 1h ok/deg/fail"]
         rows.extend(_status_row(_IG_HEALTH, p) for p in IG_PROXY_ORDER)
         rows.append(f"Override: {_ig_proxy_override or 'auto'}")
         rows.append("")
-        rows.append("TikTok          State       Last 1h ok/fail")
+        rows.append("TikTok          State       Last 1h ok/deg/fail")
         rows.extend(_status_row(_TT_HEALTH, p) for p in TIKTOK_PROXY_ORDER)
         body = "\n".join(rows)
         await update.message.reply_text(
@@ -1226,20 +1508,96 @@ async def setproxy_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await update.message.reply_text(f"Override set to {sub}.")
 
 
+async def _run_canary_cycle(
+    health: _ProxyHealthChecker,
+    proxies: list[str],
+    pool: tuple[str, ...],
+    state: dict[str, int],
+    *,
+    platform: str,
+    idx_key: str,
+    inconclusive_key: str,
+    pool_label: str,
+    video_canary: bool,
+) -> None:
+    """Probe all proxies against the active canary and apply circuit health atomically."""
+    if not proxies or not pool:
+        return
+    idx = state[idx_key] % len(pool)
+    canary_path = pool[idx]
+    results: dict[str, tuple[ProbeResult, bool, float]] = {}
+    try:
+        for proxy in proxies:
+            probe_host = _retry_target_key(platform, proxy)
+            try:
+                results[proxy] = await health.probe_canary(proxy, canary_path, host=probe_host)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("Background probe of %s failed (%s)", proxy, type(e).__name__)
+                results[proxy] = (
+                    ProbeResult(ProbeKind.HARD_FAIL, type(e).__name__),
+                    False,
+                    _monotonic(),
+                )
+
+        if results and all(res.kind == ProbeKind.SKIPPED for res, _ho, _ts in results.values()):
+            return
+
+        conclusive = health.record_canary_cycle(results, video_canary=video_canary)
+        if conclusive:
+            state[inconclusive_key] = 0
+        else:
+            state[inconclusive_key] = state.get(inconclusive_key, 0) + 1
+            if state[inconclusive_key] >= _BG_CANARY_STALE_THRESHOLD:
+                state[inconclusive_key] = 0
+                if len(pool) > 1:
+                    state[idx_key] = (idx + 1) % len(pool)
+                _log_evt("canary_stale", pool=pool_label)
+    finally:
+        health.release_canary_probes(results)
+
+
 async def _background_probe(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Periodic per-proxy probe used to keep health fresh and close circuit breakers proactively."""
+    """Periodic per-proxy probe alternating video and photo canaries with stale rotation."""
     if IG_VERIFY_EMBED:
-        for proxy in IG_PROXY_ORDER:
-            try:
-                await _ig_probe_fresh(proxy, _IG_BG_PROBE_PATH)
-            except Exception as e:  # noqa: BLE001
-                logger.warning("Background probe of %s failed (%s)", proxy, type(e).__name__)
+        cycle = _IG_BG_CANARY_STATE["cycle"]
+        _IG_BG_CANARY_STATE["cycle"] = cycle + 1
+        use_video = (cycle % 2 == 0) and bool(_IG_BG_VIDEO_PATHS)
+        if use_video:
+            await _run_canary_cycle(
+                _IG_HEALTH,
+                list(IG_PROXY_ORDER),
+                _IG_BG_VIDEO_PATHS,
+                _IG_BG_CANARY_STATE,
+                platform=PLATFORM_INSTAGRAM,
+                idx_key="video_idx",
+                inconclusive_key="video_inconclusive",
+                pool_label="ig_video",
+                video_canary=True,
+            )
+        else:
+            await _run_canary_cycle(
+                _IG_HEALTH,
+                list(IG_PROXY_ORDER),
+                _IG_BG_PHOTO_PATHS,
+                _IG_BG_CANARY_STATE,
+                platform=PLATFORM_INSTAGRAM,
+                idx_key="photo_idx",
+                inconclusive_key="photo_inconclusive",
+                pool_label="ig_photo",
+                video_canary=False,
+            )
     if TIKTOK_VERIFY_EMBED:
-        for proxy in TIKTOK_PROXY_ORDER:
-            try:
-                await _tt_probe_fresh(proxy, _TT_BG_PROBE_PATH)
-            except Exception as e:  # noqa: BLE001
-                logger.warning("Background probe of %s failed (%s)", proxy, type(e).__name__)
+        await _run_canary_cycle(
+            _TT_HEALTH,
+            list(TIKTOK_PROXY_ORDER),
+            _TT_BG_PROBE_PATHS,
+            _TT_BG_CANARY_STATE,
+            platform=PLATFORM_TIKTOK,
+            idx_key="idx",
+            inconclusive_key="inconclusive",
+            pool_label="tiktok_video",
+            video_canary=True,
+        )
 
 
 _MAX_URLS_PER_MESSAGE = 3
@@ -1273,9 +1631,25 @@ def _remember_poster(chat_id: int, message_id: int, user_id: int) -> None:
     user_message_map[key] = user_id
 
 
+_LARGE_PREVIEW_PLATFORMS = frozenset({
+    PLATFORM_X, PLATFORM_INSTAGRAM, PLATFORM_TIKTOK,
+})
+
+
+def _build_link_preview_options(
+    preview_url: str | None, *, prefer_large_media: bool = False,
+) -> LinkPreviewOptions:
+    if prefer_large_media:
+        return LinkPreviewOptions(
+            url=preview_url, is_disabled=False, prefer_large_media=True,
+        )
+    return LinkPreviewOptions(url=preview_url, is_disabled=False)
+
+
 async def _send_repost(
     bot, chat, text: str, thread_id: int | None, preview_url: str | None = None,
     reply_markup: InlineKeyboardMarkup | None = None,
+    *, prefer_large_media: bool = False,
 ):
     """Space reposts per chat under a weak lock and retry explicit flood control."""
     lock = _get_chat_send_lock(chat.id)
@@ -1286,8 +1660,8 @@ async def _send_repost(
             await asyncio.sleep(interval - elapsed)
         kwargs = {
             "chat_id": chat.id, "text": text, "parse_mode": "MarkdownV2",
-            "link_preview_options": LinkPreviewOptions(
-                url=preview_url, is_disabled=False,
+            "link_preview_options": _build_link_preview_options(
+                preview_url, prefer_large_media=prefer_large_media,
             ),
         }
         if thread_id is not None:
@@ -1315,35 +1689,50 @@ async def _send_repost(
 async def _edit_repost(
     bot, *, chat_id: int, message_id: int, text: str, preview_url: str,
     reply_markup: InlineKeyboardMarkup | None,
+    prefer_large_media: bool = False,
+    deadline: float | None = None,
 ):
-    """Edit a retry repost, retrying only explicit bounded flood-control errors."""
+    """Edit a retry repost, retrying only explicit flood-control errors within budget."""
     kwargs = {
         "chat_id": chat_id,
         "message_id": message_id,
         "text": text,
         "parse_mode": "MarkdownV2",
-        "link_preview_options": LinkPreviewOptions(
-            url=preview_url, is_disabled=False,
+        "link_preview_options": _build_link_preview_options(
+            preview_url, prefer_large_media=prefer_large_media,
         ),
         "reply_markup": reply_markup,
     }
     for attempt in range(_RETRY_EDIT_RETRY_LIMIT + 1):
         try:
+            if deadline is not None:
+                rem = deadline - _monotonic()
+                if rem <= 0.0:
+                    raise asyncio.TimeoutError("Retry edit deadline exceeded")
+                return await asyncio.wait_for(bot.edit_message_text(**kwargs), timeout=rem)
             return await bot.edit_message_text(**kwargs)
         except RetryAfter as error:
             delay = error.retry_after
             seconds = delay.total_seconds() if hasattr(delay, "total_seconds") else float(delay)
-            if attempt == _RETRY_EDIT_RETRY_LIMIT or seconds > _RETRY_MAX_RETRY_AFTER:
+            sleep_s = max(0.0, seconds) + 0.1
+            max_allowed = _RETRY_MAX_RETRY_AFTER
+            if deadline is not None:
+                max_allowed = min(max_allowed, max(0.0, deadline - _monotonic()))
+            if attempt == _RETRY_EDIT_RETRY_LIMIT or sleep_s > max_allowed:
                 raise
             logger.warning("Telegram flood control; retrying a proxy edit")
-            await asyncio.sleep(max(0, seconds) + 0.1)
+            await asyncio.sleep(sleep_s)
     raise RuntimeError("Unreachable retry edit state")
 
 
-async def _answer_callback(query, text: str) -> None:
+async def _answer_callback(query, text: str, *, deadline: float | None = None) -> None:
     try:
-        await query.answer(text)
-    except TelegramError:
+        if deadline is not None:
+            rem = max(0.01, deadline - _monotonic())
+            await asyncio.wait_for(query.answer(text), timeout=rem)
+        else:
+            await query.answer(text)
+    except (TelegramError, asyncio.TimeoutError):
         logger.debug("Callback answer was no longer available")
 
 
@@ -1378,97 +1767,249 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     query = update.callback_query
     if query is None:
         return
+    click_start = _monotonic()
+    retry_deadline = click_start + _RETRY_PROBE_BUDGET
+    answer_reserve = min(0.5, _RETRY_PROBE_BUDGET * 0.25)
+    work_deadline = retry_deadline - answer_reserve
+
     data = query.data or ""
     if not data.startswith(_RETRY_CALLBACK_PREFIX):
-        await _answer_callback(query, "This retry button is no longer valid.")
+        await _answer_callback(
+            query, "This retry button is no longer valid.", deadline=retry_deadline,
+        )
         return
     token = data[len(_RETRY_CALLBACK_PREFIX):]
     if not token or len(data) > 64 or len(token) > 64:
-        await _answer_callback(query, "This retry button is no longer valid.")
+        await _answer_callback(
+            query, "This retry button is no longer valid.", deadline=retry_deadline,
+        )
         return
 
     state = _get_retry_state(token)
     if state is None:
-        await _answer_callback(query, "This retry button has expired or the bot restarted.")
+        await _answer_callback(
+            query, "This retry button has expired or the bot restarted.",
+            deadline=retry_deadline,
+        )
         return
 
     message = query.message
     query_chat = getattr(getattr(message, "chat", None), "id", None)
     query_message_id = getattr(message, "message_id", None)
     if message is None or query_chat != state.chat_id or not isinstance(query_message_id, int):
-        await _answer_callback(query, "This retry button is no longer valid.")
+        await _answer_callback(
+            query, "This retry button is no longer valid.", deadline=retry_deadline,
+        )
         return
     if state.bot_message_id is not None and query_message_id != state.bot_message_id:
-        await _answer_callback(query, "This retry button is no longer valid.")
+        await _answer_callback(
+            query, "This retry button is no longer valid.", deadline=retry_deadline,
+        )
         return
     if state.bot_message_id is None:
         msg_from_id = getattr(getattr(message, "from_user", None), "id", None)
         bot_id = getattr(context.bot, "id", None)
         if msg_from_id is not None and bot_id is not None and msg_from_id != bot_id:
-            await _answer_callback(query, "This retry button is no longer valid.")
+            await _answer_callback(
+                query, "This retry button is no longer valid.", deadline=retry_deadline,
+            )
             return
 
     user = query.from_user
     if user is None:
-        await _answer_callback(query, "This retry button is no longer valid.")
+        await _answer_callback(
+            query, "This retry button is no longer valid.", deadline=retry_deadline,
+        )
         return
 
     if state.in_flight:
-        await _answer_callback(query, "A proxy retry is already in progress.")
+        await _answer_callback(
+            query, "A proxy retry is already in progress.", deadline=retry_deadline,
+        )
         return
     pre_now = _monotonic()
     if pre_now - state.last_click_at < _RETRY_MIN_INTERVAL_SECONDS:
-        await _answer_callback(query, "Please wait before trying another proxy.")
+        await _answer_callback(
+            query, "Please wait before trying another proxy.", deadline=retry_deadline,
+        )
         return
 
     authorised = user.id == state.owner_id
     if not authorised:
         if _is_retry_unauth_throttled(state.chat_id, user.id, pre_now):
-            await _answer_callback(query, "Only the original poster or a chat admin can do that.")
+            await _answer_callback(
+                query, "Only the original poster or a chat admin can do that.",
+                deadline=retry_deadline,
+            )
             return
         try:
-            member = await context.bot.get_chat_member(state.chat_id, user.id)
+            auth_rem = work_deadline - _monotonic()
+            if auth_rem <= 0.0:
+                await _answer_callback(
+                    query, "Telegram could not verify permissions right now. Try again shortly.",
+                    deadline=retry_deadline,
+                )
+                return
+            member = await asyncio.wait_for(
+                context.bot.get_chat_member(state.chat_id, user.id), timeout=auth_rem,
+            )
             authorised = member.status in ("administrator", "creator")
+        except asyncio.TimeoutError:
+            await _answer_callback(
+                query, "Telegram could not verify permissions right now. Try again shortly.",
+                deadline=retry_deadline,
+            )
+            return
         except TelegramError:
             authorised = False
         if not authorised:
             _record_retry_unauth_attempt(state.chat_id, user.id, _monotonic())
     if not authorised:
-        await _answer_callback(query, "Only the original poster or a chat admin can do that.")
+        await _answer_callback(
+            query, "Only the original poster or a chat admin can do that.",
+            deadline=retry_deadline,
+        )
         return
 
     if _get_retry_state(token) is not state:
-        await _answer_callback(query, "This retry button has expired or the bot restarted.")
+        await _answer_callback(
+            query, "This retry button has expired or the bot restarted.",
+            deadline=retry_deadline,
+        )
         return
     if state.bot_message_id is None:
         state.bot_message_id = query_message_id
     elif query_message_id != state.bot_message_id:
-        await _answer_callback(query, "This retry button is no longer valid.")
+        await _answer_callback(
+            query, "This retry button is no longer valid.", deadline=retry_deadline,
+        )
         return
     if state.in_flight:
-        await _answer_callback(query, "A proxy retry is already in progress.")
+        await _answer_callback(
+            query, "A proxy retry is already in progress.", deadline=retry_deadline,
+        )
         return
     now = _monotonic()
     if now - state.last_click_at < _RETRY_MIN_INTERVAL_SECONDS:
-        await _answer_callback(query, "Please wait before trying another proxy.")
+        await _answer_callback(
+            query, "Please wait before trying another proxy.", deadline=retry_deadline,
+        )
         return
     alternatives = _retry_alternative_targets(state)
     if not alternatives:
-        await _answer_callback(query, "No other configured proxy is available.")
+        await _answer_callback(
+            query, "No other configured proxy is available.", deadline=retry_deadline,
+        )
         return
 
-    target = alternatives[0]
-    new_fixed_url = _retry_url(state, target)
-    new_text = _build_message(
-        state.platform, state.username, new_fixed_url, state.clean_url,
-        state.original_url, state.user_text,
+    verify_platform = (
+        "ig" if state.platform == PLATFORM_INSTAGRAM and IG_VERIFY_EMBED
+        else "tiktok" if state.platform == PLATFORM_TIKTOK and TIKTOK_VERIFY_EMBED
+        else None
     )
-    if not _fits_telegram_message(new_text):
-        await _answer_callback(query, "The repost is too long to edit safely.")
-        return
+    health_checker = (
+        _IG_HEALTH if state.platform == PLATFORM_INSTAGRAM
+        else _TT_HEALTH if state.platform == PLATFORM_TIKTOK
+        else None
+    )
 
     state.in_flight = True
+    chosen_rank: int = state.embed_rank
     try:
+        if verify_platform is not None and health_checker is not None:
+            eligible: list[tuple[str, str]] = []
+            for candidate_target in alternatives:
+                bare_proxy = _bare_proxy_for_target(state.platform, candidate_target)
+                if health_checker.circuit_should_skip(bare_proxy):
+                    continue
+                eligible.append((bare_proxy, candidate_target))
+            if not eligible:
+                state.last_click_at = _monotonic()
+                await _answer_callback(
+                    query, "No other working proxy is available right now.",
+                    deadline=retry_deadline,
+                )
+                return
+
+            parsed_fixed = urllib.parse.urlparse(state.fixed_url)
+            probe_target = _extract_probe_target(parsed_fixed, verify_platform)
+            min_rank = max(EMBED_RANK_IMAGE_DEGRADED, state.embed_rank)
+            sem = _get_retry_probe_semaphore()
+            acquired = False
+            chosen = None
+            try:
+                wait_rem = work_deadline - _monotonic()
+                if wait_rem > 0.0:
+                    await asyncio.wait_for(sem.acquire(), timeout=wait_rem)
+                    acquired = True
+                    probe_rem = work_deadline - _monotonic()
+                    if probe_rem > 0.0:
+                        chosen, _fallback, _err = await _select_best_proxy_candidate(
+                            verify_platform,
+                            eligible,
+                            probe_target,
+                            budget=probe_rem,
+                            min_rank=min_rank,
+                        )
+            except asyncio.TimeoutError:
+                chosen = None
+            finally:
+                if acquired:
+                    sem.release()
+
+            if _get_retry_state(token) is not state:
+                await _answer_callback(
+                    query, "This retry button has expired or the bot restarted.",
+                    deadline=retry_deadline,
+                )
+                return
+            if chosen is None:
+                state.last_click_at = _monotonic()
+                await _answer_callback(
+                    query, "No other working proxy is available right now.",
+                    deadline=retry_deadline,
+                )
+                return
+            _bare, target, chosen_res = chosen
+            chosen_rank = chosen_res.embed_rank
+        else:
+            if health_checker is not None:
+                non_open = [
+                    t for t in alternatives
+                    if not health_checker.circuit_should_skip(
+                        _bare_proxy_for_target(state.platform, t)
+                    )
+                ]
+                if not non_open:
+                    state.last_click_at = _monotonic()
+                    await _answer_callback(
+                        query, "No other working proxy is available right now.",
+                        deadline=retry_deadline,
+                    )
+                    return
+                target = non_open[0]
+            else:
+                target = alternatives[0]
+
+        new_fixed_url = _retry_url(state, target)
+        effective_clean_url = state.clean_url
+        if effective_clean_url is None:
+            prev_host = _url_hostname(state.fixed_url)
+            if (
+                (state.platform == PLATFORM_INSTAGRAM and prev_host in _IG_ORIGIN_HOSTS)
+                or (state.platform == PLATFORM_TIKTOK and prev_host in _TIKTOK_ORIGIN_HOSTS)
+            ):
+                effective_clean_url = state.fixed_url
+        new_text = _build_message(
+            state.platform, state.username, new_fixed_url, effective_clean_url,
+            state.original_url, state.user_text,
+        )
+        if not _fits_telegram_message(new_text):
+            await _answer_callback(
+                query, "The repost is too long to edit safely.", deadline=retry_deadline,
+            )
+            return
+
         await _edit_repost(
             context.bot,
             chat_id=state.chat_id,
@@ -1476,37 +2017,53 @@ async def retry_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             text=new_text,
             preview_url=new_fixed_url,
             reply_markup=_retry_markup(replace(state, fixed_url=new_fixed_url)),
+            prefer_large_media=state.platform in _LARGE_PREVIEW_PLATFORMS,
+            deadline=work_deadline,
         )
     except RetryAfter:
         state.last_click_at = _monotonic()
-        await _answer_callback(query, "Telegram is rate-limiting this retry; try again shortly.")
+        await _answer_callback(
+            query, "Telegram is rate-limiting this retry; try again shortly.",
+            deadline=retry_deadline,
+        )
         state.last_click_at = _monotonic()
         return
     except BadRequest as error:
         if not _is_message_not_modified(error):
             state.last_click_at = _monotonic()
-            await _answer_callback(query, "Telegram could not update this repost. Try again shortly.")
+            await _answer_callback(
+                query, "Telegram could not update this repost. Try again shortly.",
+                deadline=retry_deadline,
+            )
             state.last_click_at = _monotonic()
             return
     except TelegramError:
         state.last_click_at = _monotonic()
-        await _answer_callback(query, "Telegram could not update this repost. Try again shortly.")
+        await _answer_callback(
+            query, "Telegram could not update this repost. Try again shortly.",
+            deadline=retry_deadline,
+        )
         state.last_click_at = _monotonic()
         return
     except Exception as error:  # noqa: BLE001 - transport mocks may raise other errors
         state.last_click_at = _monotonic()
         logger.warning("Proxy retry edit failed (%s)", type(error).__name__)
-        await _answer_callback(query, "Telegram could not update this repost. Try again shortly.")
+        await _answer_callback(
+            query, "Telegram could not update this repost. Try again shortly.",
+            deadline=retry_deadline,
+        )
         state.last_click_at = _monotonic()
         return
     finally:
         state.in_flight = False
 
     state.fixed_url = new_fixed_url
+    state.clean_url = effective_clean_url
+    state.embed_rank = chosen_rank
     state.last_click_at = _monotonic()
     if _retry_states.get(state.token) is state:
         _retry_states.move_to_end(state.token, last=True)
-    await _answer_callback(query, "Reposted with another proxy.")
+    await _answer_callback(query, "Reposted with another proxy.", deadline=retry_deadline)
     state.last_click_at = _monotonic()
 
 
@@ -1601,6 +2158,7 @@ async def process_message(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 context.bot, chat, final_message, incoming.message_thread_id,
                 preview_url=fixed_url,
                 reply_markup=retry_markup,
+                prefer_large_media=platform in _LARGE_PREVIEW_PLATFORMS,
             )
         except Forbidden:
             if retry_token is not None:

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import ipaddress
 import re
 import socket
 import time
 import urllib.parse
-from html import unescape as html_unescape
+from html.parser import HTMLParser
 
 from bot_runtime.config import (
     _ALLOWED_TIKTOK_PREFIXES,
@@ -36,24 +37,71 @@ try:
 except ImportError:
     _httpcore = None
 
-# OG meta tag matcher (handles both attribute orderings: property first OR content first).
-_OG_META_PROP_FIRST = re.compile(
-    r"""<meta[^>]+?property=["'](og:(?:image|video)(?::url|:secure_url)?)["'][^>]*?content=["']([^"']+)["']""",
-    re.IGNORECASE,
-)
-_OG_META_CONTENT_FIRST = re.compile(
-    r"""<meta[^>]+?content=["']([^"']+)["'][^>]*?property=["'](og:(?:image|video)(?::url|:secure_url)?)["']""",
-    re.IGNORECASE,
+# Strict O(N) HTML <meta> tag extractor (stdlib HTMLParser, zero regex
+# backtracking): tolerates spaces around `=`, any attribute ordering,
+# apostrophes inside double-quoted attributes, and performs exact single-pass
+# HTML character reference decoding on attribute values.
+_OG_MEDIA_PROPS = frozenset({
+    "og:image",
+    "og:image:url",
+    "og:image:secure_url",
+    "og:video",
+    "og:video:url",
+    "og:video:secure_url",
+})
+_OG_VIDEO_KEYS = frozenset({
+    "og:video",
+    "og:video:url",
+    "og:video:secure_url",
+    "twitter:player:stream",
+})
+_OG_DESC_KEYS = frozenset({
+    "og:description",
+    "twitter:description",
+})
+_DEGRADED_VIDEO_MARKERS = (
+    "[video blocked by instagram]",
 )
 
-# Video-specific extractors: used to double-check that a page claiming a video
-# embed actually links to playable video content.
-_OG_VIDEO_PROP_FIRST = re.compile(
-    r"""<meta[^>]+?(?:property|name)=["'](?:og:video(?::url|:secure_url)?|twitter:player:stream)["'][^>]*?content=["']([^"']+)["']""",
+
+class _MetaTagCollector(HTMLParser):
+    """Collect attribute dicts for <meta> tags in linear time without close()."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.metas: list[dict[str, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "meta":
+            return
+        parsed: dict[str, str] = {}
+        for key, value in attrs:
+            if key is not None and value is not None:
+                parsed.setdefault(key.lower(), value)
+        if parsed:
+            self.metas.append(parsed)
+
+    handle_startendtag = handle_starttag
+
+# Strict finite suffix allowlists for direct media CDN redirects (health.py).
+_IG_MEDIA_CDN_SUFFIXES = (
+    "cdninstagram.com",
+    "fbcdn.net",
+)
+_TIKTOK_MEDIA_CDN_SUFFIXES = (
+    "tiktokcdn.com",
+    "tiktokcdn-us.com",
+    "tiktokcdn-eu.com",
+    "tiktokcdn-in.com",
+    "tiktokv.com",
+    "muscdn.com",
+)
+_IG_VIDEO_PATH_RE = re.compile(
+    r"^/(?:(?:[A-Za-z0-9._]+/)?(?:reel|reels|tv)|share/reel)/[^/]+/?$",
     re.IGNORECASE,
 )
-_OG_VIDEO_CONTENT_FIRST = re.compile(
-    r"""<meta[^>]+?content=["']([^"']+)["'][^>]*?(?:property|name)=["'](?:og:video(?::url|:secure_url)?|twitter:player:stream)["']""",
+_TT_VIDEO_PATH_RE = re.compile(
+    r"^/@[^/]+/video/[0-9]+/?$",
     re.IGNORECASE,
 )
 
@@ -330,22 +378,86 @@ if _httpx is not None and _httpcore is not None:
             )
 
 
+def _iter_meta_attrs(text: str) -> list[dict[str, str]]:
+    """Return lowercased attribute dicts for each complete <meta ...> tag in HTML text."""
+    collector = _MetaTagCollector()
+    with contextlib.suppress(AssertionError):
+        collector.feed(text)
+    return collector.metas
+
+
 def _has_og_media(text: str) -> str | None:
     """Return the first og:image / og:video URL found, or None."""
-    for m in _OG_META_PROP_FIRST.finditer(text):
-        return m.group(2)
-    for m in _OG_META_CONTENT_FIRST.finditer(text):
-        return m.group(1)
+    for attrs in _iter_meta_attrs(text):
+        prop = attrs.get("property", "").strip().lower()
+        content = attrs.get("content", "")
+        if prop in _OG_MEDIA_PROPS and content:
+            return content
     return None
 
 
 def _og_video_url(text: str) -> str | None:
     """Return the single-pass HTML-unescaped og:video / twitter:player:stream URL if declared."""
-    for m in _OG_VIDEO_PROP_FIRST.finditer(text):
-        return html_unescape(m.group(1))
-    for m in _OG_VIDEO_CONTENT_FIRST.finditer(text):
-        return html_unescape(m.group(1))
+    for attrs in _iter_meta_attrs(text):
+        prop = attrs.get("property", "").strip().lower()
+        name = attrs.get("name", "").strip().lower()
+        content = attrs.get("content", "")
+        if content and (prop in _OG_VIDEO_KEYS or name in _OG_VIDEO_KEYS):
+            return content
     return None
+
+
+def _has_degraded_video_marker(text: str) -> bool:
+    """True when an OG/Twitter description carries a known blocked-video fallback marker."""
+    for attrs in _iter_meta_attrs(text):
+        prop = attrs.get("property", "").strip().lower()
+        name = attrs.get("name", "").strip().lower()
+        if prop in _OG_DESC_KEYS or name in _OG_DESC_KEYS:
+            desc = attrs.get("content", "").lower()
+            if any(marker in desc for marker in _DEGRADED_VIDEO_MARKERS):
+                return True
+    return False
+
+
+def _is_video_expected_path(platform_name: str, path: str) -> bool:
+    """True when the URL path structure specifically identifies video content."""
+    clean_path = urllib.parse.urlsplit(path or "/").path or "/"
+    if platform_name == "ig":
+        return bool(_IG_VIDEO_PATH_RE.fullmatch(clean_path))
+    if platform_name == "tiktok":
+        return bool(_TT_VIDEO_PATH_RE.fullmatch(clean_path))
+    return False
+
+
+def _host_matches_suffix(host: str, suffixes: tuple[str, ...]) -> bool:
+    low = host.lower().rstrip(".")
+    return any(low == s or low.endswith("." + s) for s in suffixes)
+
+
+def _is_valid_media_destination(platform_name: str, proxy: str, final_url: str) -> bool:
+    """Verify final host of a direct image/* or video/* media response."""
+    try:
+        parsed = urllib.parse.urlsplit(final_url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    final_host = (parsed.hostname or "").lower().rstrip(".")
+    if not final_host:
+        return False
+    if _is_allowed_proxy_host(platform_name, proxy, final_host):
+        return True
+    if platform_name == "ig":
+        return (
+            final_host in _IG_ORIGIN_HOSTS
+            or _host_matches_suffix(final_host, _IG_MEDIA_CDN_SUFFIXES)
+        )
+    if platform_name == "tiktok":
+        return (
+            final_host in _TIKTOK_ORIGIN_HOSTS
+            or _host_matches_suffix(final_host, _TIKTOK_MEDIA_CDN_SUFFIXES)
+        )
+    return False
 
 
 def _bare_host(host: str) -> str:
@@ -432,13 +544,14 @@ def _is_valid_html_destination(
     if not (served_by_proxy or allowed_origin):
         return False
 
+    clean_input_path = urllib.parse.urlsplit(input_path or "/").path or "/"
     final_path = parsed.path or "/"
     if _path_has_blocked_prefix(final_path, blocked_prefixes):
         return False
-    if final_path == "/" and (input_path or "/").strip("/"):
+    if final_path == "/" and clean_input_path.strip("/"):
         return False
 
-    req_id = _extract_platform_resource_id(platform_name, input_path)
+    req_id = _extract_platform_resource_id(platform_name, clean_input_path)
     fin_id = _extract_platform_resource_id(platform_name, final_path)
     if req_id is not None and fin_id != req_id:
         return False
@@ -446,12 +559,12 @@ def _is_valid_html_destination(
     if platform_name == "tiktok" and req_id is None:
         req_low = request_host.lower().rstrip(".")
         is_short = req_low.startswith(("vm.", "vt.")) or bool(
-            _TT_SHORT_T_PATH_RE.fullmatch(input_path or "")
+            _TT_SHORT_T_PATH_RE.fullmatch(clean_input_path)
         )
         direct_same_url = (
             not redirected
             and final_host == req_low
-            and final_path == (input_path or "/")
+            and final_path == clean_input_path
             and not parsed.query
             and not parsed.fragment
         )
