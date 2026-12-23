@@ -6,6 +6,11 @@ A Telegram bot that removes known tracking parameters from URLs and converts X/T
   <img src="fixupxer_round.png" alt="FixupXer Bot Logo" width="150">
 </p>
 
+## Changes in 0.5.1 (2026-12-23)
+
+- **Shared declarative rules catalog (`cleaners/data/rules-catalog.json`):** Universal tracking keys/prefixes, lightweight platform cleaners, `CleanerRegistry` domain hints, and built-in embed/legacy/retired proxy rosters are now loaded from the shared MIT-licensed catalog synchronized with the FixupXer Android repository (`cleaners/catalog.py`), verified by `tests/test_catalog_integrity.py`.
+- **Six additional synced platform cleaners:** Added The Guardian (exact host, case-insensitive `cmp`), The New York Times (exact host, `smid`), Wikipedia (`wprov`), Threads (`igshid`, `xmt`), Google Store (`hl`, `selections`), and Bilibili (`vd_source`, `seid`, `share_source`, `copy_link`), matching Android `ParameterRuleCatalog`.
+
 ## Changes in 0.5.0 (2026-12-23)
 
 Security, concurrency, cleaner-parity, and maintainability release:
