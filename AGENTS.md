@@ -44,7 +44,7 @@ za ciljani zahvat odaberi relevantne testne datoteke prema README-u.
 
 | Vrsta zahvata | Početne postojeće provjere u `tests/` |
 |---|---|
-| Cleaner, host matching, encoding ili redirect | `test_cleaners_engine.py`, `test_cleaners_json.py`, `test_cleaner_regressions.py` |
+| Cleaner, host matching, encoding ili redirect | `test_cleaners_engine.py`, `test_cleaners_json.py`, `test_cleaner_regressions.py`, `test_catalog_integrity.py` |
 | Proxy konfiguracija i konverzija | `test_bot_configuration.py`, `test_bot_helpers.py`; prema dosegu i cleaner regresije |
 | Slanje, brisanje, retry, ograničenja poruka ili privatnost logova | `test_bot_processing.py`; za tekst i entitete i `test_bot_message_entities.py` |
 | HTTP probe, resursne granice ili timeout | `test_bot_probes.py`, `test_bot_probe_timeout.py`; za izbor proxyja i `test_bot_helpers.py` |

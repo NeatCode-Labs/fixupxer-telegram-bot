@@ -10,20 +10,27 @@ import urllib.parse
 from dataclasses import dataclass
 
 import cleaners as cleaner_engine
+from cleaners.catalog import (
+    RETIRED_UNSAFE_FRONTENDS,
+    TIKTOK_LEGACY_PROXIES,
+    TIKTOK_PROXY_DOMAINS,
+    X_EMBED_DEFAULT,
+    X_LEGACY_EMBED_DOMAINS,
+)
 
 logger = logging.getLogger("fixupxer_bot")
 
-_RETIRED_PROXY_DOMAINS = ("facebookez.com", "kkinstagram.com")
+_RETIRED_PROXY_DOMAINS = RETIRED_UNSAFE_FRONTENDS
 _LOCAL_BLOCKED_HOSTS = frozenset({"localhost"})
 _LOCAL_BLOCKED_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
 _PROXY_ORIGIN_DOMAINS = (
     "instagram.com", "tiktok.com", "twitter.com", "x.com", "facebook.com",
     "fb.com", "fb.watch", "youtube.com", "youtu.be", "reddit.com", "redd.it",
     "threads.net", "threads.com", "bsky.app", "pinterest.com", "pin.it",
-    "fixupx.com", "fxtwitter.com", "vxtwitter.com",
+    X_EMBED_DEFAULT, *X_LEGACY_EMBED_DOMAINS,
 )
-_TIKTOK_PROXY_DOMAINS = ("tnktok.com", "tfxktok.com", "tiktokez.com", "kktiktok.com")
-_TIKTOK_LEGACY_PROXIES = ("vxtiktok.com", "tiktxk.com")
+_TIKTOK_PROXY_DOMAINS = TIKTOK_PROXY_DOMAINS
+_TIKTOK_LEGACY_PROXIES = TIKTOK_LEGACY_PROXIES
 _ALLOWED_TIKTOK_PREFIXES = frozenset({"", "www.", "m.", "vm.", "vt."})
 _IG_ORIGIN_HOSTS = frozenset({"instagram.com", "www.instagram.com", "m.instagram.com"})
 _TIKTOK_ORIGIN_HOSTS = frozenset({

@@ -79,6 +79,10 @@ from bot_runtime.network import (
     _og_video_url as _og_video_url,
 )
 from bot_runtime.storage import _DELETE_TOKEN_TTL_SECONDS
+from cleaners.catalog import (
+    INSTAGRAM_DEFAULT_PROXIES,
+    INSTAGRAM_HISTORICAL_HOSTS,
+)
 
 try:
     from dotenv import load_dotenv
@@ -152,13 +156,8 @@ BOT_ADMINS: list[int] = _parse_int_csv(os.environ.get("FIXUPXER_ADMINS"), "FIXUP
 STATS_DISABLED: bool = os.environ.get("FIXUPXER_DISABLE_STATS") == "1"
 
 # ---- Instagram proxy configuration --------------------------------------
-_DEFAULT_IG_PROXIES = (
-    "toinstagram.com", "adamlikes.men", "instagram7.com",
-)
-_HISTORICAL_IG_HOSTS = (
-    "eeinstagram.com",
-    "ddinstagram.com",
-)
+_DEFAULT_IG_PROXIES = INSTAGRAM_DEFAULT_PROXIES
+_HISTORICAL_IG_HOSTS = INSTAGRAM_HISTORICAL_HOSTS
 IG_PROXY_ORDER: list[str] = _parse_proxy_order(
     os.environ.get("FIXUPXER_IG_PROXY_ORDER"), _DEFAULT_IG_PROXIES,
     platform="instagram",

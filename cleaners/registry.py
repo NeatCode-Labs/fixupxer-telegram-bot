@@ -5,6 +5,16 @@ import re
 from collections.abc import Iterable
 
 from .base import CleanerCategory, CleanerUtils, UrlCleaner
+from .catalog import (
+    ALL_PARAMETER_RULES,
+    INSTAGRAM_DEFAULT_PROXIES,
+    INSTAGRAM_HISTORICAL_HOSTS,
+    RETIRED_UNSAFE_FRONTENDS,
+    TIKTOK_LEGACY_PROXIES,
+    TIKTOK_PROXY_DOMAINS,
+    X_EMBED_DEFAULT,
+    X_LEGACY_EMBED_DOMAINS,
+)
 
 _DOMAIN_HINTS: dict[str, tuple[str, ...]] = {
     "amazon": (
@@ -23,33 +33,26 @@ _DOMAIN_HINTS: dict[str, tuple[str, ...]] = {
                 "youtube-nocookie.com", "youtu.be"),
     "facebook": ("facebook.com", "m.facebook.com", "fb.com", "fb.watch"),
     "reddit": ("reddit.com", "old.reddit.com", "new.reddit.com", "redd.it"),
-    "twitter": ("twitter.com", "x.com", "fixupx.com", "fxtwitter.com",
-                "vxtwitter.com"),
-    "instagram": ("instagram.com", "eeinstagram.com",
-                  "instagram7.com", "toinstagram.com", "adamlikes.men",
-                  "ddinstagram.com"),
-    "tiktok": ("tiktok.com", "vm.tiktok.com", "m.tiktok.com",
-               "tiktokcdn.com", "tiktokv.com",
-               "tnktok.com", "tfxktok.com", "tiktokez.com", "kktiktok.com",
-               "vxtiktok.com", "tiktxk.com"),
+    "twitter": ("twitter.com", "x.com", X_EMBED_DEFAULT, *X_LEGACY_EMBED_DOMAINS),
+    "instagram": (
+        "instagram.com",
+        *INSTAGRAM_DEFAULT_PROXIES,
+        *INSTAGRAM_HISTORICAL_HOSTS,
+    ),
+    "tiktok": (
+        "tiktok.com", "vm.tiktok.com", "m.tiktok.com",
+        "tiktokcdn.com", "tiktokv.com",
+        *TIKTOK_PROXY_DOMAINS,
+        *TIKTOK_LEGACY_PROXIES,
+    ),
     "linkedin": ("linkedin.com", "lnkd.in"),
     "substack": ("substack.com",),
-    "pinterest": ("pinterest.com", "pin.it"),
-    "snapchat": ("snapchat.com", "snap.com"),
-    "discord": ("discord.com", "discord.gg"),
-    "telegram_web": ("t.me", "telegram.me"),
-    "whatsapp": ("wa.me", "whatsapp.com", "api.whatsapp.com"),
-    "twitch": ("twitch.tv",),
-    "netflix": ("netflix.com",),
-    "spotify": ("spotify.com", "open.spotify.com", "spotify.link"),
-    "github": ("github.com",),
-    "stackoverflow": ("stackoverflow.com", "stackexchange.com"),
-    "ebay": ("ebay.com", "ebay.co.uk", "ebay.de"),
-    "shopify": ("myshopify.com",),
-    "aliexpress": ("aliexpress.com", "aliexpress.us", "ae.aliexpress.com"),
-    "bing": ("bing.com",),
-    "duckduckgo": ("duckduckgo.com",),
-    "medium": ("medium.com",),
+    **{
+        rule.id: tuple(
+            dict.fromkeys(d.removeprefix("www.") for d in rule.bot_domains)
+        )
+        for rule in ALL_PARAMETER_RULES
+    },
 }
 
 
@@ -102,7 +105,7 @@ class CleanerRegistry:
                 ):
                     raise ValueError("Proxy aliases must be bare DNS hostnames")
                 reserved = (
-                    "facebookez.com", "kkinstagram.com",
+                    *RETIRED_UNSAFE_FRONTENDS,
                     *(hint for cid, hints in _DOMAIN_HINTS.items() if cid != platform
                       for hint in hints),
                     *(other for cid, values in configured.items() if cid != platform
