@@ -6,12 +6,17 @@ import urllib.parse
 
 from ..base import CleanerCategory, CleanerUtils, UrlCleaner
 
-_DOMAINS = (
+_STOREFRONT_DOMAINS = (
     "amazon.com", "amazon.co.uk", "amazon.de", "amazon.fr",
     "amazon.it", "amazon.es", "amazon.ca", "amazon.co.jp",
     "amazon.in", "amazon.com.br", "amazon.com.mx", "amazon.com.au",
+)
+
+_SHORT_DOMAINS = (
     "amzn.to", "amzn.eu", "amzn.asia",
 )
+
+_DOMAINS = _STOREFRONT_DOMAINS + _SHORT_DOMAINS
 
 _TRACKING = frozenset({
     "tag", "linkCode", "linkId", "camp", "creative",
@@ -58,13 +63,15 @@ _PRESERVE = frozenset({
     "sort", "lo", "fs",
 })
 
-# Order matters: only explicit Amazon product path patterns canonicalize to `/dp/<ASIN>`.
-# Broad single-segment matching is omitted so short links (`amzn.to`), `/wishlist/`,
-# `/stores/`, and arbitrary 10-char path segments are never misclassified as ASINs.
+# Order matters: only anchored Amazon storefront product paths canonicalize to `/dp/<ASIN>`.
+# Broad/unanchored matching is omitted so short links (`amzn.to`), `/wishlist/`,
+# `/stores/` (even containing `/dp/`), and arbitrary 10-char segments are never rewritten.
+_LOCALE_PREFIX = r"(?:/-/[A-Za-z]{2}(?:[-_][A-Za-z]{2})?)?"
+_NON_PRODUCT_PREFIX = r"(?!stores/|wishlist/|registry/|hz/|gp/|exec/|s/|b/|gift-cards/)"
 _ASIN_PATTERNS = [
-    re.compile(r"/dp/([A-Z0-9]{10})(?:/|$)"),
-    re.compile(r"/gp/product/([A-Z0-9]{10})(?:/|$)"),
-    re.compile(r"/exec/obidos/ASIN/([A-Z0-9]{10})(?:/|$)"),
+    re.compile(rf"^{_LOCALE_PREFIX}/(?:{_NON_PRODUCT_PREFIX}[^/]+/)?dp/([A-Z0-9]{{10}})(?:/.*)?$"),
+    re.compile(rf"^{_LOCALE_PREFIX}/gp/(?:product|aw/d)/([A-Z0-9]{{10}})(?:/.*)?$"),
+    re.compile(rf"^{_LOCALE_PREFIX}/exec/obidos/ASIN/([A-Z0-9]{{10}})(?:/.*)?$"),
 ]
 
 class _AmazonCleaner(UrlCleaner):
@@ -98,12 +105,14 @@ class _AmazonCleaner(UrlCleaner):
 
     @staticmethod
     def _extract_asin(url: str) -> str | None:
+        if not CleanerUtils.host_matches(url, _STOREFRONT_DOMAINS):
+            return None
         try:
             path = urllib.parse.urlsplit(url).path
         except ValueError:
             return None
         for pat in _ASIN_PATTERNS:
-            m = pat.search(path)
+            m = pat.match(path)
             if m:
                 return m.group(1)
         return None

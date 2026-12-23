@@ -300,6 +300,26 @@ def test_clean_with_preserved_protects_overlapping_general_key_including_after_r
         "https://www.amazon.de/gp/product/B08N5WRWNW/ref=abc?custom=1&tag=x#top",
         "https://www.amazon.de/dp/B08N5WRWNW?custom=1#top",
     ),
+    (
+        "https://www.amazon.de/-/en/Some-Product/dp/B08N5WRWNW/ref=sr_1_1?tag=x&custom=1",
+        "https://www.amazon.de/dp/B08N5WRWNW?custom=1",
+    ),
+    (
+        "https://m.amazon.de/-/de_DE/gp/aw/d/B08N5WRWNW?psc=1&tag=x",
+        "https://m.amazon.de/dp/B08N5WRWNW",
+    ),
+    (
+        "https://www.amazon.de/-/en/stores/example/dp/B08N5WRWNW?tag=x&keep=1",
+        "https://www.amazon.de/-/en/stores/example/dp/B08N5WRWNW?keep=1",
+    ),
+    (
+        "https://www.amazon.com/wishlist/dp/B08N5WRWNW?tag=x&keep=1",
+        "https://www.amazon.com/wishlist/dp/B08N5WRWNW?keep=1",
+    ),
+    (
+        "https://amzn.to/dp/B08N5WRWNW?tag=x",
+        "https://amzn.to/dp/B08N5WRWNW",
+    ),
 ])
 def test_special_platform_routes_preserve_functional_components(url: str, expected: str) -> None:
     assert deep_clean(url) == expected
